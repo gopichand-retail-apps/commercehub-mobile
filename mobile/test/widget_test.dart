@@ -1,0 +1,319 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:supportflow/features/access/access_repository.dart';
+import 'package:supportflow/main.dart';
+import 'package:supportflow/shared/api.dart';
+import 'package:supportflow/shared/content.dart';
+import 'package:supportflow/shared/content_fallback.dart';
+
+import 'test_support.dart';
+
+Future<void> start(
+  WidgetTester tester,
+  StubApi api,
+  MemoryVault vault, [
+  Locale? locale,
+]) async {
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        apiProvider.overrideWithValue(api),
+        vaultProvider.overrideWithValue(vault),
+      ],
+      child: SupportFlow(
+        content: Content.parse(bundledFallback),
+        locale: locale,
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+Future<void> signIn(WidgetTester tester) async {
+  await tester.enterText(find.byKey(const Key('username')), 'synthetic.agent');
+  await tester.enterText(
+    find.byKey(const Key('password')),
+    'widget-only-password',
+  );
+  await tester.tap(find.widgetWithText(FilledButton, 'Sign in'));
+  await tester.pumpAndSettle();
+}
+
+Future<void> tapText(WidgetTester tester, Finder finder) async {
+  await tester.ensureVisible(finder);
+  await tester.tap(finder);
+  await tester.pumpAndSettle();
+}
+
+Future<void> lifecycle(WidgetTester tester, AppLifecycleState state) =>
+    tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      'flutter/lifecycle',
+      const StringCodec().encodeMessage(state.toString()),
+      (_) {},
+    );
+
+void main() {
+  testWidgets(
+    'a public correction keeps its audience and link through reopening its saved draft',
+    (tester) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final api = StubApi();
+      final vault = MemoryVault();
+      addTearDown(api.close);
+      await start(tester, api, vault);
+      await signIn(tester);
+      await tapText(tester, find.text('New case'));
+      await tester.enterText(
+        find.byKey(const Key('case-subject')),
+        'Synthetic correction case',
+      );
+      await tapText(tester, find.widgetWithText(FilledButton, 'Create case'));
+      api.addMessage('public', 'Original public update');
+      api.addMessage('internal', 'Peer private note', senderId: 'peer-id');
+      await tapText(tester, find.text('Thread'));
+      expect(find.text('Correct entry 2'), findsNothing);
+      await tapText(tester, find.text('Correct entry 1'));
+      final audience = find.widgetWithText(ChoiceChip, 'Public reply');
+      expect(tester.widget<ChoiceChip>(audience).selected, isTrue);
+      expect(tester.widget<ChoiceChip>(audience).onSelected, isNull);
+      final composer = find.byKey(const Key('case-thread-entry'));
+      await tester.enterText(composer, 'Updated public explanation');
+      FocusScope.of(tester.element(composer)).unfocus();
+      await tester.pumpAndSettle();
+      final scroll = find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      final save = find.widgetWithText(TextButton, 'Save draft').hitTestable();
+      await tester.scrollUntilVisible(save, 220, scrollable: scroll);
+      await tester.tap(save);
+      await tester.pumpAndSettle();
+      expect(
+        vault.values.values.any((value) => value.contains('message-1')),
+        isTrue,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      await start(tester, api, vault);
+      await tapText(tester, find.text('Open saved case'));
+      await tapText(tester, find.text('Thread'));
+      expect(find.text('Updated public explanation'), findsOneWidget);
+      expect(tester.widget<ChoiceChip>(audience).selected, isTrue);
+      final record = find
+          .widgetWithText(FilledButton, 'Record entry')
+          .hitTestable();
+      await tester.scrollUntilVisible(record, 220, scrollable: scroll);
+      await tester.tap(record);
+      await tester.pumpAndSettle();
+      expect(find.text('Record this as a public reply?'), findsOneWidget);
+      await tapText(
+        tester,
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.widgetWithText(FilledButton, 'Record entry'),
+        ),
+      );
+      expect(api.threadEntries.last['correctsMessageId'], 'message-1');
+      expect(api.threadEntries.last['visibility'], 'public');
+      expect(api.threadEntries.first['plainText'], 'Original public update');
+      await tester.ensureVisible(find.text('Corrects entry 1'));
+      await tester.pumpAndSettle();
+      expect(find.bySemanticsLabel('Corrects entry 1'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'case actions show the committed assignment and enable work for its assignee',
+    (tester) async {
+      final api = StubApi();
+      addTearDown(api.close);
+      await start(tester, api, MemoryVault());
+      await signIn(tester);
+      await tapText(tester, find.text('New case'));
+      await tester.enterText(
+        find.byKey(const Key('case-subject')),
+        'Synthetic workflow case',
+      );
+      await tapText(tester, find.widgetWithText(FilledButton, 'Create case'));
+      await tapText(tester, find.text('Case actions'));
+      await tapText(tester, find.text('Claim case'));
+      expect(find.text('Start work'), findsOneWidget);
+      await tapText(tester, find.text('Start work'));
+      expect(find.text('In progress'), findsOneWidget);
+      expect(find.text('Resolve case'), findsOneWidget);
+      expect(find.text('Reopen case'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'the thread confirms public visibility and polls only while open',
+    (tester) async {
+      final api = StubApi();
+      addTearDown(api.close);
+      await start(tester, api, MemoryVault());
+      await signIn(tester);
+      await tapText(tester, find.text('New case'));
+      await tester.enterText(
+        find.byKey(const Key('case-subject')),
+        'Synthetic transcript case',
+      );
+      await tapText(tester, find.widgetWithText(FilledButton, 'Create case'));
+      await tapText(tester, find.text('Thread'));
+      await tester.enterText(
+        find.byKey(const Key('case-thread-entry')),
+        'Synthetic public update',
+      );
+      await tapText(tester, find.widgetWithText(ChoiceChip, 'Public reply'));
+      await tapText(
+        tester,
+        find.widgetWithText(FilledButton, 'Record entry').first,
+      );
+      expect(find.text('Record this as a public reply?'), findsOneWidget);
+      expect(api.threadEntries, isEmpty);
+      await tapText(
+        tester,
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.widgetWithText(FilledButton, 'Record entry'),
+        ),
+      );
+      expect(api.threadEntries.single['visibility'], 'public');
+      api.addMessage('internal', 'Synthetic peer note');
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.text('Synthetic peer note'), findsOneWidget);
+      await tapText(tester, find.text('Overview'));
+      final requests = api.threadReads;
+      await tester.pump(const Duration(seconds: 6));
+      expect(api.threadReads, requests);
+    },
+  );
+
+  testWidgets(
+    'returning after revocation hides the inbox and clears secure state',
+    (tester) async {
+      final api = StubApi();
+      addTearDown(api.close);
+      final vault = MemoryVault();
+      await start(tester, api, vault);
+      await signIn(tester);
+      expect(find.text('Inbox'), findsOneWidget);
+      final check = Completer<void>();
+      api.waitForSessionCheck = check.future;
+      await lifecycle(tester, AppLifecycleState.paused);
+      await lifecycle(tester, AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(find.text('Checking access').hitTestable(), findsOneWidget);
+      expect(find.text('Inbox').hitTestable(), findsNothing);
+      api.revoked = true;
+      check.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('Sign in to your support desk'), findsOneWidget);
+      expect(vault.values, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'validates input, preserves a draft, and retries an unknown submission with the same ID',
+    (tester) async {
+      final api = StubApi()..loseResponse = true;
+      addTearDown(api.close);
+      final vault = MemoryVault();
+      await start(tester, api, vault);
+      await signIn(tester);
+      expect(find.text('No cases yet'), findsOneWidget);
+      await tapText(tester, find.text('New case'));
+      final submit = find.widgetWithText(FilledButton, 'Create case');
+      await tapText(tester, submit);
+      expect(
+        find.text('Enter a subject between 5 and 120 characters.'),
+        findsOneWidget,
+      );
+      await tester.enterText(
+        find.byKey(const Key('case-subject')),
+        'Cracked display carton',
+      );
+      await tapText(tester, find.text('Save draft'));
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pumpAndSettle();
+      await tapText(tester, find.text('New case'));
+      expect(find.text('Cracked display carton'), findsOneWidget);
+      await tapText(tester, submit);
+      expect(find.textContaining('server response is unknown'), findsOneWidget);
+      await tapText(tester, find.text('Check submission'));
+      expect(api.writes, hasLength(2));
+      expect(api.writes.first, api.writes.last);
+      expect(find.text('Case details'), findsOneWidget);
+      expect(find.text('Case opened'), findsOneWidget);
+      expect(
+        vault.values.keys.where((key) => key.startsWith('case-draft:')),
+        isEmpty,
+      );
+    },
+  );
+
+  testWidgets('denies invalid credentials, keeps owner out, and signs out', (
+    tester,
+  ) async {
+    final api = StubApi()..rejected = true;
+    addTearDown(api.close);
+    final vault = MemoryVault();
+    await start(tester, api, vault);
+    await signIn(tester);
+    expect(find.text('Check your username and password.'), findsOneWidget);
+    api.rejected = false;
+    api.role = 'owner';
+    await signIn(tester);
+    expect(find.text('Support agent access required'), findsOneWidget);
+    expect(find.text('New case'), findsNothing);
+    await tester.tap(find.byTooltip('Sign out'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('username')), findsOneWidget);
+    expect(vault.values, isEmpty);
+  });
+
+  testWidgets(
+    'fits compact RTL and 200 percent scaling with a scrollable sign-in screen',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 568);
+      tester.view.devicePixelRatio = 1;
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.view.reset);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final api = StubApi();
+      addTearDown(api.close);
+      await start(tester, api, MemoryVault(), const Locale('ar'));
+      final username = find.byKey(const Key('username'));
+      expect(Directionality.of(tester.element(username)), TextDirection.rtl);
+      await tester.ensureVisible(find.byType(FilledButton));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('tablet retains the inbox beside a case detail', (tester) async {
+    tester.view.physicalSize = const Size(1024, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final api = StubApi();
+    addTearDown(api.close);
+    await start(tester, api, MemoryVault());
+    await signIn(tester);
+    expect(find.text('Select a case to view its details'), findsOneWidget);
+    await tapText(tester, find.text('New case'));
+    await tester.enterText(
+      find.byKey(const Key('case-subject')),
+      'Synthetic replacement request',
+    );
+    await tapText(tester, find.widgetWithText(FilledButton, 'Create case'));
+    expect(find.text('Case details'), findsOneWidget);
+    expect(find.text('Inbox'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+}

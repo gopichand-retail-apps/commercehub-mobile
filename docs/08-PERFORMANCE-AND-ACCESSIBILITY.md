@@ -1,0 +1,5 @@
+# Performance and accessibility
+
+The API records sanitized request duration and uses bounded request sizes, SQL deadlines and paginated reads. The local inbox benchmark uses 60 matching records, three warm-ups and 25 samples for a 50-case page. Its HTTP timing includes response parsing. Device render timing and field load remain separate checks. The open staff thread polls every five seconds in foreground. See the [release evidence](RELEASE-EVIDENCE.md#p1-staff-workflow) for the actual timings.
+
+The UI uses standard material focus primitives, semantic controls, adaptive layout and locale-aware time labels. The narrow Arabic/large-text and wide cases are covered by widget checks. The installed run drives Android accessibility nodes and records screenshots. That evidence covers the tested flow and sizes. A manual TalkBack/VoiceOver run, reduced-motion and keyboard checks on physical devices, measured contrast across all states, and low-memory performance remain open. [Device matrix](DEVICE-COMPATIBILITY.md) · [Executed checks](RELEASE-EVIDENCE.md)

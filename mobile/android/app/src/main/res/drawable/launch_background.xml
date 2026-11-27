@@ -1,0 +1,5 @@
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/supportflow_navy" />
+    <item android:width="108dp" android:height="108dp" android:gravity="center"
+        android:drawable="@drawable/supportflow_mark" />
+</layer-list>

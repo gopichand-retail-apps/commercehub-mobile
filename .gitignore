@@ -1,0 +1,26 @@
+.runtime/
+.tools/
+node_modules/
+coverage/
+.expo/
+.env*
+!.env.example
+*.jks
+*.keystore
+
+# Native build output (Flutter project lives in mobile/)
+**/ios/Pods/
+**/android/build/
+**/android/app/build/
+
+# Signing material, service credentials and API keys
+*.p8
+*.p12
+*.pem
+*.key
+*.mobileprovision
+key.properties
+google-services.json
+GoogleService-Info.plist
+credentials.json
+service-account*.json

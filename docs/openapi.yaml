@@ -1,0 +1,356 @@
+openapi: 3.1.0
+info:
+  title: SupportFlow local support desk
+  version: 1.2.0
+servers:
+  - url: http://127.0.0.1:54721
+security:
+  - staff: []
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      security: []
+      responses:
+        '200': { description: Process accepting connections }
+        default: { $ref: '#/components/responses/Failure' }
+  /readyz:
+    get:
+      operationId: getReadiness
+      security: []
+      responses:
+        '200': { description: Case schema accessible to API role }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/session:
+    post:
+      operationId: signIn
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, password]
+              properties:
+                username: { type: string, minLength: 3, maxLength: 40 }
+                password: { type: string, minLength: 12, maxLength: 128, writeOnly: true }
+      responses:
+        '201':
+          description: Eight-hour revocable session
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, session]
+                properties:
+                  token: { type: string, minLength: 43, maxLength: 43 }
+                  session: { $ref: '#/components/schemas/Session' }
+        default: { $ref: '#/components/responses/Failure' }
+    get:
+      operationId: restoreSession
+      responses:
+        '200':
+          description: Verified current staff scope
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        default: { $ref: '#/components/responses/Failure' }
+    delete:
+      operationId: signOut
+      responses:
+        '204': { description: Session revoked }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/cases:
+    get:
+      operationId: findCases
+      description: Agent only. Snapshot pagination over own business and site, sorted by descending update time and ID.
+      parameters:
+        - name: q
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 80 }
+        - name: priority
+          in: query
+          schema: { $ref: '#/components/schemas/Priority' }
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/CaseStatus' }
+        - name: assignment
+          in: query
+          schema: { type: string, enum: [mine, unassigned] }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
+        - name: cursor
+          in: query
+          schema: { type: string, maxLength: 556 }
+      responses:
+        '200':
+          description: Authorized page. The cursor must be reused with the same scope and filters.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/CaseSummary' }
+                  nextCursor: { type: [string, 'null'] }
+        default: { $ref: '#/components/responses/Failure' }
+    post:
+      operationId: createCase
+      description: Agent only. Case, event and receipt commit together. Retry the same normalized payload and operation key.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateCase' }
+      responses:
+        '201': { $ref: '#/components/responses/CommittedCase' }
+        '200': { $ref: '#/components/responses/CommittedCase' }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/cases/{id}:
+    get:
+      operationId: getCase
+      description: Agent only. Unknown and out-of-scope IDs both return 404.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Scoped case and the latest 50 immutable staff history events
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [item, events]
+                properties:
+                  item: { $ref: '#/components/schemas/CaseSummary' }
+                  events:
+                    type: array
+                    items:
+                      type: object
+                      required: [kind, revision, actorId, recordedAt]
+                      properties:
+                        kind: { enum: [created, claimed, assigned, started, resolved, reopened, prioritized, messageAdded] }
+                        revision: { type: integer, minimum: 1 }
+                        actorId: { type: string, format: uuid }
+                        recordedAt: { type: string, format: date-time }
+                        details: { type: [object, 'null'] }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/cases/{id}/actions:
+    post:
+      operationId: changeCase
+      description: Scoped staff command with expected revision. Assignment, priority and reopen require a supervisor.
+      parameters:
+        - $ref: '#/components/parameters/CaseId'
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CaseAction' }
+      responses:
+        '200': { $ref: '#/components/responses/CommittedCase' }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/cases/{id}/messages:
+    get:
+      operationId: getStaffThread
+      description: Staff-only chronological page. An empty response preserves the continuation cursor.
+      parameters:
+        - $ref: '#/components/parameters/CaseId'
+        - name: after
+          in: query
+          schema: { type: string, maxLength: 556 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
+      responses:
+        '200':
+          description: Current scoped thread page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor, hasMore, caseRevision]
+                properties:
+                  nextCursor: { type: string }
+                  hasMore: { type: boolean }
+                  caseRevision: { type: integer, minimum: 1 }
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/StaffMessage' }
+        default: { $ref: '#/components/responses/Failure' }
+    post:
+      operationId: recordMessage
+      description: Commits an immutable entry and local receipt. A correction links to an entry with the same case and audience.
+      parameters:
+        - $ref: '#/components/parameters/CaseId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [clientMessageId, expectedCaseRevision, visibility, plainText]
+              properties:
+                clientMessageId: { type: string, format: uuid }
+                expectedCaseRevision: { type: integer, minimum: 1 }
+                visibility: { $ref: '#/components/schemas/Audience' }
+                plainText: { type: string, minLength: 1, maxLength: 800 }
+                correctsMessageId:
+                  type: string
+                  format: uuid
+                  description: Optional target. Only its author or a site supervisor may record a correction.
+      responses:
+        '201': { $ref: '#/components/responses/MessageReceipt' }
+        '200': { $ref: '#/components/responses/MessageReceipt' }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/site/agents:
+    get:
+      operationId: getAssignableStaff
+      description: Supervisor-only directory of up to 50 active assignable staff in the current site.
+      responses:
+        '200':
+          description: Local site assignments
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, username]
+                      properties:
+                        id: { type: string, format: uuid }
+                        username: { type: string }
+        default: { $ref: '#/components/responses/Failure' }
+components:
+  parameters:
+    CaseId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  securitySchemes:
+    staff: { type: http, scheme: bearer }
+  responses:
+    CommittedCase:
+      description: Authoritative case receipt. Creation uses 201 for the first commit and 200 for replay.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/CaseSummary' }
+    MessageReceipt:
+      description: Original message receipt with server-assigned order, time and revision.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [messageId, sequence, visibility, committedAt, caseRevision]
+            properties:
+              messageId: { type: string, format: uuid }
+              sequence: { type: integer, minimum: 1 }
+              visibility: { $ref: '#/components/schemas/Audience' }
+              committedAt: { type: string, format: date-time }
+              caseRevision: { type: integer, minimum: 1 }
+              correctsMessageId: { type: string, format: uuid }
+    Failure:
+      description: 400 malformed request or cursor, 401 missing/invalid credentials or session, 403 forbidden role/browser,
+        404 unavailable resource, 409 stale revision, prohibited transition or changed replay payload,
+        413 oversized body, 415 invalid content type,
+        422 case validation, 429 local admission limit, 503 unavailable.
+      headers:
+        X-Correlation-Id:
+          schema: { type: string, format: uuid }
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code, message, correlationId]
+            properties:
+              code: { type: string }
+              message: { type: string }
+              correlationId: { type: string, format: uuid }
+              fields: { type: object, additionalProperties: { type: string } }
+  schemas:
+    Category: { type: string, enum: [order, product, account, other] }
+    Priority: { type: string, enum: [low, normal, high, urgent] }
+    CaseStatus: { type: string, enum: [open, assigned, inProgress, resolved] }
+    Audience: { type: string, enum: [internal, public] }
+    CaseAction:
+      type: object
+      additionalProperties: false
+      required: [action, expectedCaseRevision]
+      properties:
+        action: { type: string, enum: [claim, assign, start, resolve, reopen, setPriority] }
+        expectedCaseRevision: { type: integer, minimum: 1, maximum: 2147483646 }
+        assigneeId: { type: string, format: uuid, description: Required for assign }
+        outcome: { type: string, enum: [solved, workaround, referred], description: Required for resolve }
+        reason: { type: string, minLength: 8, maxLength: 240, description: Required for resolve and reopen }
+        priority: { $ref: '#/components/schemas/Priority' }
+    StaffMessage:
+      type: object
+      required: [id, senderId, senderName, sequence, visibility, plainText, committedAt]
+      properties:
+        id: { type: string, format: uuid }
+        senderId: { type: string, format: uuid }
+        senderName: { type: string }
+        sequence: { type: integer, minimum: 1 }
+        visibility: { $ref: '#/components/schemas/Audience' }
+        plainText: { type: string, minLength: 1, maxLength: 800 }
+        committedAt: { type: string, format: date-time }
+        correctsMessageId: { type: [string, 'null'], format: uuid }
+        correctsSequence: { type: [integer, 'null'], minimum: 1 }
+    Session:
+      type: object
+      required: [id, username, businessId, siteId, role, businessName, siteName, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        businessId: { type: string, format: uuid }
+        siteId: { type: string, format: uuid }
+        role: { enum: [owner, agent, supervisor] }
+        businessName: { type: string }
+        siteName: { type: string }
+        expiresAt: { type: string, format: date-time }
+    CreateCase:
+      type: object
+      additionalProperties: false
+      required: [subject, category, priority]
+      properties:
+        subject: { type: string, minLength: 5, maxLength: 120 }
+        category: { $ref: '#/components/schemas/Category' }
+        priority: { $ref: '#/components/schemas/Priority' }
+        orderReference: { type: string, minLength: 1, maxLength: 64, description: Unverified label }
+    CaseSummary:
+      type: object
+      required: [id, creatorId, subject, category, priority, status, source, updatedAt, revision, orderReference]
+      properties:
+        id: { type: string, format: uuid }
+        creatorId: { type: string, format: uuid }
+        subject: { type: string }
+        category: { $ref: '#/components/schemas/Category' }
+        priority: { $ref: '#/components/schemas/Priority' }
+        status: { $ref: '#/components/schemas/CaseStatus' }
+        source: { const: manual }
+        updatedAt: { type: string, format: date-time }
+        revision: { type: integer, minimum: 1 }
+        orderReference: { type: [string, 'null'] }
+        assigneeId: { type: [string, 'null'], format: uuid }
+        assigneeName: { type: [string, 'null'] }
