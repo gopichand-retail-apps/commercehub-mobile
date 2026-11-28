@@ -12,7 +12,8 @@ import { createProfile, dbUrl, freePort, hex, initializeDatabase, startPostgres,
 const bin = process.env.SF_PG_BIN;
 const serial = process.argv[2];
 const apk = process.argv[3];
-const previousApk = process.argv[4];
+const historyOnly = process.argv[4] === '--history-only';
+const previousApk = historyOnly ? undefined : process.argv[4];
 const adb = join(process.env.ANDROID_HOME ?? '', 'platform-tools', 'adb.exe');
 const packageId = 'local.supportflow.supportflow.dev';
 const activity = packageId + '/local.supportflow.supportflow.MainActivity';
@@ -279,6 +280,40 @@ async function reopenCase() {
   console.log('Verified: supervisor reopened the resolved case with rationale.');
 }
 
+async function verifyCaseHistory() {
+  const historySubject = 'Synthetic long case history';
+  const jsonHeader = { 'content-type': 'application/json' };
+  const login = await fetch(base + '/v1/session', {
+    method: 'POST', headers: jsonHeader, body: JSON.stringify(supervisor), signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(login.status, 201);
+  const { token } = await login.json();
+  const headers = { ...jsonHeader, authorization: 'Bearer ' + token };
+  const created = await fetch(base + '/v1/cases', {
+    method: 'POST', headers: { ...headers, 'idempotency-key': randomUUID() }, signal: AbortSignal.timeout(5000),
+    body: JSON.stringify({ subject: historySubject, category: 'other', priority: 'normal' }),
+  });
+  assert.equal(created.status, 201);
+  const { id } = await created.json();
+  for (let revision = 1; revision < 55; revision++) {
+    const sent = await fetch(base + '/v1/cases/' + id + '/messages', {
+      method: 'POST', headers, signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({ visibility: 'internal', plainText: 'Synthetic history entry ' + revision,
+        clientMessageId: randomUUID(), expectedCaseRevision: revision }),
+    });
+    assert.equal(sent.status, 201);
+    assert.equal((await sent.json()).caseRevision, revision + 1);
+  }
+  await tap('Refresh inbox');
+  await tap(historySubject);
+  const load = await reach('Load earlier');
+  assert.equal(load.clickable, 'true');
+  tapNode(load);
+  await reach('Beginning of case history.');
+  await reach('Case opened');
+  console.log('Verified: Android exposed the Load earlier action and reached intake on the 55-event case.');
+}
+
 assert.equal(device('emu', 'avd', 'name').split(/[\r\n]+/)[0], 'SupportFlow_V3_QA',
   'Use the disposable SupportFlow AVD.');
 assert.ok(!device('reverse', '--list').includes('tcp:' + port), 'The verification port is mapped already.');
@@ -307,6 +342,22 @@ try {
   installed = true;
   device('shell', 'pm', 'clear', packageId);
   device('shell', 'am', 'start', '-n', activity);
+  if (historyOnly) {
+    await signIn(supervisor);
+    await verifyCaseHistory();
+  } else {
+    await verifyInstalledStaffWorkflow();
+  }
+} finally {
+  try {
+    if (installed) device('shell', 'am', 'force-stop', packageId);
+    if (mapped) device('reverse', '--remove', 'tcp:' + port);
+  } finally {
+    try { await stopApi(api); } finally { await stopPostgres(bin, profile); }
+  }
+}
+
+async function verifyInstalledStaffWorkflow() {
   await signIn(first);
   await visible('No cases yet');
   await screenshot('android-empty-inbox');
@@ -374,12 +425,7 @@ try {
   assert.ok(!ui().some(node => [node.text, node['content-desc']].includes(offlineSubject)));
   console.log('Verified: revoking the active agent while backgrounded cleared the case view on return.');
   await reopenCase();
-  console.log('Android P0 and P1 passed.');
-} finally {
-  try {
-    if (installed) device('shell', 'am', 'force-stop', packageId);
-    if (mapped) device('reverse', '--remove', 'tcp:' + port);
-  } finally {
-    try { await stopApi(api); } finally { await stopPostgres(bin, profile); }
-  }
+  await tap('Back');
+  await verifyCaseHistory();
+  console.log('Android P0, P1 and case history passed.');
 }

@@ -31,6 +31,8 @@ class StubApi extends ApiClient {
   final messageAttempts = <String>[];
   final messageReceipts = <String, JsonObject>{};
   final history = <JsonObject>[];
+  final historyRequests = <String>[];
+  ApiFailure? blockHistoryOnce;
 
   JsonObject get session => {
     'id': 'agent-id',
@@ -68,6 +70,15 @@ class StubApi extends ApiClient {
     if (path.endsWith('/messages')) {
       return method == 'POST' ? _send(body!) : _thread(query);
     }
+    if (path.endsWith('/history')) {
+      final before = query!['before']!;
+      historyRequests.add(before);
+      if (blockHistoryOnce case final error?) {
+        blockHistoryOnce = null;
+        throw error;
+      }
+      return _historyPage(int.parse(before));
+    }
     if (path.endsWith('/actions')) {
       final action = field<String>(body!, 'action');
       final status = switch (action) {
@@ -92,6 +103,7 @@ class StubApi extends ApiClient {
             ? 'started'
             : 'resolved',
         'recordedAt': '2026-11-24T12:00:00Z',
+        'revision': revision,
       });
       return savedCase!;
     }
@@ -119,12 +131,19 @@ class StubApi extends ApiClient {
         'nextCursor': null,
       };
     }
+    return {'item': savedCase, ..._historyPage(null)};
+  }
+
+  JsonObject _historyPage(int? before) {
+    final candidates = [
+      {'kind': 'created', 'revision': 1, 'recordedAt': '2026-11-24T12:00:00Z'},
+      ...history,
+    ].where((event) => before == null || (event['revision'] as int) < before);
+    final skip = candidates.length > 50 ? candidates.length - 50 : 0;
+    final events = candidates.skip(skip).toList();
     return {
-      'item': savedCase,
-      'events': [
-        {'kind': 'created', 'recordedAt': '2026-11-24T12:00:00Z'},
-        ...history,
-      ],
+      'events': events,
+      'nextEventCursor': skip == 0 ? null : events.first['revision'].toString(),
     };
   }
 
@@ -171,6 +190,12 @@ class StubApi extends ApiClient {
     const time = '2026-11-24T12:00:00Z';
     final revision = (savedCase?['revision'] as int? ?? 1) + 1;
     if (savedCase != null) savedCase = {...savedCase!, 'revision': revision};
+    history.add({
+      'kind': 'messageAdded',
+      'revision': revision,
+      'recordedAt': time,
+      'details': {'visibility': visibility},
+    });
     final sequence = threadEntries.length + 1;
     threadEntries.add({
       'id': id,

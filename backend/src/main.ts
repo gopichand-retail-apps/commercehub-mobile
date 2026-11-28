@@ -4,7 +4,8 @@ import type { IncomingMessage } from 'node:http';
 import { ApiError, listInput, uuid } from './contracts.ts';
 import { accountLock, hashPassword, login, readPrincipal, revokeSession, sessionView, tokenHashFrom } from './identity.ts';
 import { database, loopback, transaction } from './db.ts';
-import { caseDetail, createCase, listCases } from './cases.ts';
+import { createCase, listCases } from './cases.ts';
+import { caseDetail, earlierCaseHistory } from './case-history.ts';
 import { appendMessage, changeCase, siteAgents } from './case-commands.ts';
 import { threadPage } from './thread.ts';
 import { admission, oneHeader, readBody, validateRequest } from './http.ts';
@@ -39,16 +40,16 @@ async function route(req: IncomingMessage) {
   const method = req.method;
   admit();
   if (method === 'GET' && (path === '/healthz' || path === '/readyz')) {
-    if (path === '/readyz') await pool.query('SELECT corrects_message_id FROM sf.case_messages LIMIT 1');
+    if (path === '/readyz') await pool.query('SELECT 1 FROM sf.inbox_snapshot_cases LIMIT 0');
     return { status: 200, body: { status: 'ok' } };
   }
   if (method === 'POST' && path === '/v1/session') return loginRequest(req);
   const tokenHash = tokenHashFrom(oneHeader(req, 'authorization'));
   const creating = method === 'POST' && path === '/v1/cases';
-  const match = /^\/v1\/cases\/([^/]+)(?:\/(actions|messages))?$/.exec(path);
+  const match = /^\/v1\/cases\/([^/]+)(?:\/(actions|messages|history))?$/.exec(path);
   const caseId = match?.[1] && uuid.test(match[1]) ? match[1] : null;
   const resource = match?.[2];
-  const work = method === 'POST' && caseId !== null && resource !== undefined;
+  const work = method === 'POST' && caseId !== null && (resource === 'actions' || resource === 'messages');
   const input = creating || work ? await readBody(req) : undefined;
   return transaction(pool, async client => {
     // Logout takes an exclusive account lock before verifying the session. Other operations use a shared lock.
@@ -88,7 +89,10 @@ async function route(req: IncomingMessage) {
       return { status: 200, body: result.response };
     }
     if (caseId !== null && !resource && method === 'GET') {
-      return { status: 200, body: await caseDetail(client, principal, caseId) };
+      return { status: 200, body: await caseDetail(client, principal, caseId, cursorKey) };
+    }
+    if (caseId !== null && resource === 'history' && method === 'GET') {
+      return { status: 200, body: await earlierCaseHistory(client, principal, caseId, url.searchParams, cursorKey) };
     }
     throw new ApiError(404, 'route_unavailable');
   });

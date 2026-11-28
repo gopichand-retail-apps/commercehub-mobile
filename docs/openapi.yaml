@@ -65,7 +65,9 @@ paths:
   /v1/cases:
     get:
       operationId: findCases
-      description: Agent only. Snapshot pagination over own business and site, sorted by descending update time and ID.
+      description: >
+        Agent or supervisor only. The first page fixes eligible case IDs and their descending update-time and ID order
+        for 15 minutes. Later pages return current summaries in that order after checking current staff scope.
       parameters:
         - name: q
           in: query
@@ -87,7 +89,7 @@ paths:
           schema: { type: string, maxLength: 556 }
       responses:
         '200':
-          description: Authorized page. The cursor must be reused with the same scope and filters.
+          description: Authorized page. Reuse the cursor with the same actor, business, site, filters and limit.
           content:
             application/json:
               schema:
@@ -119,7 +121,7 @@ paths:
   /v1/cases/{id}:
     get:
       operationId: getCase
-      description: Agent only. Unknown and out-of-scope IDs both return 404.
+      description: Agent or supervisor only. Unknown and out-of-scope IDs both return 404.
       parameters:
         - name: id
           in: path
@@ -127,25 +129,41 @@ paths:
           schema: { type: string, format: uuid }
       responses:
         '200':
-          description: Scoped case and the latest 50 immutable staff history events
+          description: Scoped case and up to 50 latest immutable staff events, oldest to newest within the page.
           content:
             application/json:
               schema:
                 type: object
-                required: [item, events]
+                required: [item, events, nextEventCursor]
                 properties:
                   item: { $ref: '#/components/schemas/CaseSummary' }
                   events:
-                    type: array
-                    items:
-                      type: object
-                      required: [kind, revision, actorId, recordedAt]
-                      properties:
-                        kind: { enum: [created, claimed, assigned, started, resolved, reopened, prioritized, messageAdded] }
-                        revision: { type: integer, minimum: 1 }
-                        actorId: { type: string, format: uuid }
-                        recordedAt: { type: string, format: date-time }
-                        details: { type: [object, 'null'] }
+                    $ref: '#/components/schemas/CaseEvents'
+                  nextEventCursor: { type: [string, 'null'] }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/cases/{id}/history:
+    get:
+      operationId: getEarlierCaseHistory
+      description: >
+        Staff only. Returns up to 50 events strictly before the signed revision boundary, oldest to newest within
+        the page. The cursor is bound to actor, business, site and case, and each request rechecks staff access.
+      parameters:
+        - $ref: '#/components/parameters/CaseId'
+        - name: before
+          in: query
+          required: true
+          schema: { type: string, maxLength: 556 }
+      responses:
+        '200':
+          description: Earlier events and a continuation cursor, or null when intake has been reached.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events, nextEventCursor]
+                properties:
+                  events: { $ref: '#/components/schemas/CaseEvents' }
+                  nextEventCursor: { type: [string, 'null'] }
         default: { $ref: '#/components/responses/Failure' }
   /v1/cases/{id}/actions:
     post:
@@ -289,6 +307,18 @@ components:
               correlationId: { type: string, format: uuid }
               fields: { type: object, additionalProperties: { type: string } }
   schemas:
+    CaseEvents:
+      type: array
+      maxItems: 50
+      items:
+        type: object
+        required: [kind, revision, actorId, recordedAt]
+        properties:
+          kind: { enum: [created, claimed, assigned, started, resolved, reopened, prioritized, messageAdded] }
+          revision: { type: integer, minimum: 1 }
+          actorId: { type: string, format: uuid }
+          recordedAt: { type: string, format: date-time }
+          details: { type: [object, 'null'] }
     Category: { type: string, enum: [order, product, account, other] }
     Priority: { type: string, enum: [low, normal, high, urgent] }
     CaseStatus: { type: string, enum: [open, assigned, inProgress, resolved] }

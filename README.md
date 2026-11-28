@@ -1,5 +1,7 @@
 # SupportFlow
 
+For production implementation, read the [current work orders and release instructions](AGENTS.override.md) together with the existing app specification and universal standard.
+
 **CommerceHub mobile — a staff support desk for customer cases on Android and iOS, built with Flutter.**
 
 | Pairs with | Repository |

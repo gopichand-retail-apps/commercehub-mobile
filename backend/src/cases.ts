@@ -15,7 +15,6 @@ export type Case = ReturnType<typeof createInput> & {
   id: string; status: CaseStatus; source: 'manual'; revision: number; creatorId: string; updatedAt: Date;
   assigneeId: string | null; assigneeName: string | null;
 };
-type CaseEvent = { kind: string; revision: number; actorId: string; recordedAt: Date; details: object | null };
 
 export async function createCase(client: PoolClient, actor: Principal, operationId: string | undefined, input: unknown) {
   requireAgent(actor);
@@ -23,7 +22,7 @@ export async function createCase(client: PoolClient, actor: Principal, operation
   const payload = createInput(input);
   const fingerprint = digest(JSON.stringify(payload));
   const scope = [actor.businessId, actor.siteId, actor.id, operationId];
-  // Serialize local intake within a site so the snapshot watermark never skips an in-flight lower number.
+  // Serialize intake receipt checks so concurrent submissions with the same key replay the committed case.
   await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', ['intake:' + actor.siteId]);
   const receipt = (await client.query<{ fingerprint: string; response: Case }>(
     'SELECT fingerprint, response FROM sf.case_receipts WHERE ' + byScope + ' AND actor_id = $3 AND operation_id = $4',
@@ -64,48 +63,74 @@ export async function readCase(client: PoolClient, actor: Principal, id: string,
   return item;
 }
 
-export async function caseDetail(client: PoolClient, actor: Principal, id: string) {
-  const { messageSequence: _, publicSequence: _public, ...item } = await readCase(client, actor, id);
-  const events = (await client.query<CaseEvent>(
-    'SELECT kind, revision, actor_id AS "actorId", recorded_at AS "recordedAt", details FROM sf.case_events WHERE ' +
-      byScope + ' AND case_id = $3 ORDER BY revision DESC LIMIT 50', [actor.businessId, actor.siteId, id],
+type Filters = ReturnType<typeof listInput>;
+type Cursor = { snapshot: string; position: number };
+type PositionedCase = Case & { position: number };
+
+async function startInbox(client: PoolClient, actor: Principal, filters: Filters, cursor: Cursor) {
+  // Reclaim a bounded batch without waiting on another request's cleanup.
+  await client.query(
+    'DELETE FROM sf.inbox_snapshots WHERE id IN (' +
+      'SELECT id FROM sf.inbox_snapshots WHERE expires_at <= statement_timestamp()' +
+      ' ORDER BY expires_at LIMIT 16 FOR UPDATE SKIP LOCKED)',
+  );
+  // One statement observes one version of membership and order, including the returned page.
+  return (await client.query<PositionedCase>(`
+    WITH eligible AS MATERIALIZED (
+      SELECT id AS case_id, row_number() OVER (ORDER BY updated_at DESC, id DESC)::integer AS position
+      FROM sf.cases WHERE ${byScope}
+        AND ($4 = '' OR strpos(lower(subject), lower($4)) > 0)
+        AND ($5 = '' OR priority = $5) AND ($6 = '' OR status = $6)
+        AND ($7 = '' OR ($7 = 'mine' AND assignee_id = $3) OR ($7 = 'unassigned' AND assignee_id IS NULL))
+    ), snapshot AS (
+      INSERT INTO sf.inbox_snapshots (id, business_id, site_id, actor_id, expires_at)
+      SELECT $8, $1, $2, $3, statement_timestamp() + interval '15 minutes'
+      WHERE EXISTS (SELECT 1 FROM eligible WHERE position > $9)
+      RETURNING id
+    ), frozen AS (
+      INSERT INTO sf.inbox_snapshot_cases (snapshot_id, position, case_id)
+      SELECT snapshot.id, position, case_id FROM snapshot CROSS JOIN eligible WHERE position > $9
+    )
+    SELECT ${caseProjection}, position FROM eligible JOIN sf.cases ON cases.id = eligible.case_id
+    WHERE position <= ($9::integer + 1) ORDER BY position`,
+    [actor.businessId, actor.siteId, actor.id, filters.search, filters.priority, filters.status ?? '',
+      filters.assignment ?? '', cursor.snapshot, filters.limit],
   )).rows;
-  return { item, events: events.reverse() };
 }
 
-type Filters = ReturnType<typeof listInput>;
-type Cursor = { snapshot: string; updatedAt: string; id: string; validUntil: number };
-const cursorTtl = 15 * 60_000;
+async function continueInbox(client: PoolClient, actor: Principal, limit: number, cursor: Cursor) {
+  const { rows } = await client.query<PositionedCase | { position: null }>(`
+    SELECT page.* FROM sf.inbox_snapshots snapshot
+    LEFT JOIN LATERAL (
+      SELECT ${caseProjection}, position
+      FROM sf.inbox_snapshot_cases entry JOIN sf.cases ON cases.id = entry.case_id
+      WHERE entry.snapshot_id = snapshot.id AND cases.business_id = $2 AND cases.site_id = $3
+        AND position > $5 ORDER BY position LIMIT $6
+    ) page ON true
+    WHERE snapshot.id = $1 AND snapshot.business_id = $2 AND snapshot.site_id = $3
+      AND snapshot.actor_id = $4 AND snapshot.expires_at > statement_timestamp()
+    ORDER BY page.position`,
+    [cursor.snapshot, actor.businessId, actor.siteId, actor.id, cursor.position, limit + 1],
+  );
+  // A valid snapshot with no remaining accessible cases has one row with a null position.
+  if (rows.length === 0) throw new ApiError(400, 'cursor_expired');
+  return rows.filter(row => row.position !== null);
+}
 
 export async function listCases(client: PoolClient, actor: Principal, filters: Filters, key: string) {
   requireAgent(actor);
-  const binding = [actor.businessId, actor.siteId, actor.id, filters.search, filters.priority, filters.limit,
-    ...(filters.status || filters.assignment ? [filters.status ?? '', filters.assignment ?? ''] : [])];
-  const cursor = filters.cursor === null ? null : decodeCursor<Cursor>(key, binding, filters.cursor);
-  if (cursor && cursor.validUntil < Date.now()) throw new ApiError(400, 'cursor_expired');
-  const scope = [actor.businessId, actor.siteId];
-  const snapshot = cursor?.snapshot ?? (await client.query<{ watermark: string }>(
-    'SELECT coalesce(max(intake_number), 0) AS watermark FROM sf.cases WHERE ' + byScope, scope,
-  )).rows[0]?.watermark ?? '0';
-
-  const results = (await client.query<Case>(
-    'SELECT ' + caseProjection + ' FROM sf.cases WHERE ' + byScope +
-      " AND intake_number <= $3 AND ($4 = '' OR strpos(lower(subject), lower($4)) > 0)" +
-      " AND ($5 = '' OR priority = $5)" +
-      ' AND ($6::timestamptz IS NULL OR (updated_at, id) < ($6::timestamptz, $7::uuid))' +
-      " AND ($9 = '' OR status = $9) AND ($10 = '' OR ($10 = 'mine' AND assignee_id = $11)" +
-      " OR ($10 = 'unassigned' AND assignee_id IS NULL)) ORDER BY updated_at DESC, id DESC LIMIT $8",
-    [...scope, snapshot, filters.search, filters.priority, cursor?.updatedAt ?? null, cursor?.id ?? null,
-      filters.limit + 1, filters.status ?? '', filters.assignment ?? '', actor.id],
-  )).rows;
-  const more = results.length > filters.limit;
-  const items = results.slice(0, filters.limit);
-  const last = items.at(-1);
-  let nextCursor: string | null = null;
-  if (more && last) {
-    const next: Cursor = { snapshot, id: last.id, updatedAt: last.updatedAt.toISOString(),
-      validUntil: cursor?.validUntil ?? Date.now() + cursorTtl };
-    nextCursor = encodeCursor(key, binding, next);
-  }
-  return { items, nextCursor };
+  const binding = ['inbox-snapshot', actor.businessId, actor.siteId, actor.id, filters.search, filters.priority,
+    filters.status, filters.assignment, filters.limit];
+  const cursor = filters.cursor === null
+    ? { snapshot: randomUUID(), position: 0 }
+    : decodeCursor<Cursor>(key, binding, filters.cursor);
+  const results = filters.cursor === null
+    ? await startInbox(client, actor, filters, cursor)
+    : await continueInbox(client, actor, filters.limit, cursor);
+  const page = results.slice(0, filters.limit);
+  const last = page.at(-1);
+  const nextCursor = results.length > filters.limit && last
+    ? encodeCursor(key, binding, { ...cursor, position: last.position })
+    : null;
+  return { items: page.map(({ position: _position, ...item }) => item), nextCursor };
 }

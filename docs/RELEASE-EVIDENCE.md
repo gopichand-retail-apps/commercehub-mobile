@@ -1,5 +1,37 @@
 # SupportFlow verification
 
+## Stable inbox pagination and earlier case history
+
+Validation date November 28, 2026. Worktree `supportflow-pagination` is based on `2ae04046bc8970aa8165cd00b45a8d45a9e50f27`. `git pull --ff-only origin main` returned up to date before edits, and `git merge-base --is-ancestor origin/main HEAD` passed. The implementation and verification use the working tree above that revision. The pre-existing README and instruction overlay were preserved.
+
+### Local verification
+
+Windows, Node 24.15.0, TypeScript 6.0.3, PostgreSQL 18.7, Flutter 3.50.1, Dart 3.14.0 and JDK 17.0.19. The backend harness uses isolated synthetic databases, probed loopback ports and separate PostgreSQL owner/runtime logins. No real staff, customer, order or contact data was used.
+
+| Check | Command and observed result |
+| --- | --- |
+| Original inbox bug | From `backend`, `node --test test/persistence.test.mjs` with the new regression and the old inbox code reproduced the omission. Two of four original IDs were returned after two still-unread cases changed status or priority. |
+| TypeScript and PostgreSQL | From `backend` with portable `SF_PG_BIN` and pinned Node, `node node_modules/typescript/bin/tsc --noEmit` and `node --test --experimental-test-coverage test/contracts.test.ts test/work-contracts.test.ts test/persistence.test.mjs` passed. All 20 tests passed. With 60 matching cases, three warm-ups and 25 HTTP samples, the 50-case first page measured p50 5.4 ms and p95 6.9 ms on loopback. |
+| Inbox acceptance | Four original cases returned once and in the original order after case updates and restart of the API and PostgreSQL. Assignment and priority changed, one still-matching case moved ahead by update time, and a new case and a newly matching case stayed outside the original set. Scoped summaries reflected the current revisions. The test rejects altered cursors, filters, page size, a different actor or site, expired snapshots and revoked access. A subsequent first page purged the expired snapshot's positions. |
+| History and privacy | A supervisor retrieved revisions 1–55 in order across two pages, including intake, even with revision 56 appended before the earlier request. Replay returned the same earlier page. Scope, case, cursor tampering and session revocation checks passed. The PostgreSQL public projection returned the public original and its correction at positions 1 and 2, with no internal entry, identifier or correction link in that projection. A cross-audience correction was rejected. |
+| Migration and recovery | Existing synthetic version 1 data advanced through versions 2 and 3 to version 4, preserving case IDs, event history and receipt replay. The suite also restored a database backup into an empty target. Migration 4 adds disposable snapshot tables. Roll back the API with the additive schema left in place and start a fresh inbox if a cursor is rejected. [Migration 4](../backend/migrations/004_inbox_snapshots.sql) |
+| Flutter | From `mobile`, `dart tool/generate_content.dart --check`, `flutter analyze --no-pub`, and `flutter test --coverage --no-pub --concurrency=1` passed. All 17 tests passed. The widget test verifies the accessible Load earlier label, retries the same cursor after a lost request, reaches intake once, and retains the loaded history on refresh when a new event arrives. An earlier run overlapping native and database checks timed out in two HTTP transport tests. The serial rerun passed both. |
+| Contract and dependencies | `python -m openapi_spec_validator docs/openapi.yaml` passed with validator 0.7.2 on Python 3.13. `git diff --check` passed. `npm.cmd audit --omit=dev` reported zero vulnerabilities in the runtime dependencies. |
+| Android debug artifact | From `mobile`, `flutter build apk --debug --target-platform android-x64 --no-pub` passed. `apksigner verify --verbose --print-certs` verified the v2 debug signer. `aapt dump badging` reported `local.supportflow.supportflow.dev`, version `0.3.0+3`, minimum API 24, target API 36, Internet and the package's receiver permission. The bundled content matched the source. The 116,214,896-byte APK at `mobile/build/app/outputs/flutter-apk/app-debug.apk` has SHA-256 `28484a53f7b3c28edce4eef5f01df960e63a75a842d89836bac5fed2a1141412`. |
+| Installed Android history | From `backend` with `ANDROID_HOME` and `SF_PG_BIN` set, `node tools/verify-android.mjs emulator-5602 ../mobile/build/app/outputs/flutter-apk/app-debug.apk --history-only` passed. The dedicated `SupportFlow_V3_QA` API 35 x86-64 emulator reached intake on a 55-event case and exposed Load earlier as a clickable accessibility node. The first broader run was blocked by an Android System UI dialog. After dismissing it, the broader rerun verified intake and a second staff session after restart, then timed out waiting for Start work. Full staff workflow re-verification and manual TalkBack remain open for this artifact. |
+
+The updated inbox keeps a 15-minute browsing snapshot. Refresh applies current filters and ordering, including after upgrading from an earlier cursor format. History continues from a signed revision boundary. Internal notes and linkage remain on the staff side of the existing audience rules.
+
+Node coverage measured 97.42% lines, 92.37% branches and 95.96% functions. `cases.ts` measured 97.22% branches and `case-history.ts` measured 100% branches. Flutter LCOV measured 1,379 of 1,783 lines (77.34%), below the 90% target. Statements, changed-code coverage and Flutter branch/function metrics remain unmeasured.
+
+### Hosted staging, Play test track and production
+
+| Stage | Status and owner |
+| --- | --- |
+| Hosted staging | Pending owner-approved synthetic pilot. The API is a loopback Node process with a native Argon2 dependency, a local-only database/profile and process-local admission. The mobile release needs HTTPS configuration. Before selecting Workers, qualify a managed identity adapter with verified issuer and subject mapped to current staff grants, cache-free PostgreSQL transactions, revocation, CPU and quota behavior. A compatible Node host remains a deployment candidate for local-password authentication. The maintainer owns runtime proof, migration and recovery rehearsal. [Hosted pilot, estimate and rollout](INFRASTRUCTURE-AND-COST.md#hosted-pilot-assessment) |
+| Play test track | The owner confirmed permanent ID `local.supportflow.supportflow` on November 28, 2026. Gradle retains the existing base ID and development suffix. Upload signing is not configured. Owner-controlled upload key and Play App Signing, a release ARM64 AAB with monotonic version code and checked manifest/fingerprint, target API and 16 KB checks, physical-phone install and upgrade from the track, and listing, privacy, support and Data safety review remain open. [Build and release gates](07-MOBILE-BUILD-AND-RELEASE.md) |
+| Production | Pending approved hosting, authorization/recovery rehearsal, device and accessibility verification, support ownership and an approved rollout. iOS build/signing and physical Android verification remain open. CommerceHub case/order context and customer-facing delivery require separate authorized contracts. |
+
 ## 0.3.0 staff corrections and recovery
 
 Validation date November 27, 2026. Staff can record a correction linked to an original note or reply. The original author or a supervisor at the same site can make the correction. PostgreSQL enforces the original audience and case, and both entries remain in the history.

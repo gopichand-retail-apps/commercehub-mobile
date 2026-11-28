@@ -8,7 +8,7 @@ const pool = database('owner');
 const command = process.argv[2];
 
 async function migrate() {
-  const migrations = ['001_initial.sql', '002_case_work.sql', '003_message_corrections.sql'];
+  const migrations = ['001_initial.sql', '002_case_work.sql', '003_message_corrections.sql', '004_inbox_snapshots.sql'];
   const requested = process.argv[3];
   const version = requested === undefined ? migrations.length : Number(requested);
   if (!Number.isInteger(version) || version < 1 || version > migrations.length) {

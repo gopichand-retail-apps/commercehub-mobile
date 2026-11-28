@@ -57,6 +57,57 @@ Future<void> lifecycle(WidgetTester tester, AppLifecycleState state) =>
     );
 
 void main() {
+  testWidgets('Load earlier retries its cursor and reads 55 events to intake', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(412, 915);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final api = StubApi()
+      ..role = 'supervisor'
+      ..savedCase = {
+        'id': 'case-id',
+        'subject': 'Synthetic long case history',
+        'source': 'manual',
+        'creatorId': 'agent-id',
+        'status': 'open',
+        'revision': 1,
+        'updatedAt': '2026-11-24T12:00:00Z',
+        'category': 'other',
+        'priority': 'normal',
+        'orderReference': null,
+      }
+      ..blockHistoryOnce = const ApiFailure('network');
+    addTearDown(api.close);
+    for (var revision = 2; revision <= 55; revision++) {
+      api.addMessage('internal', 'Synthetic internal event $revision');
+    }
+    await start(tester, api, MemoryVault());
+    await signIn(tester);
+    await tapText(tester, find.text('Synthetic long case history'));
+
+    final load = find.widgetWithText(OutlinedButton, 'Load earlier');
+    await tester.ensureVisible(load);
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel('Load earlier'), findsOneWidget);
+    expect(find.text('Case opened'), findsNothing);
+    expect(find.text('Internal note'), findsNWidgets(50));
+    await tapText(tester, load);
+    expect(api.historyRequests, ['6']);
+    expect(find.text('Internal note'), findsNWidgets(50));
+    await tapText(tester, load);
+    expect(api.historyRequests, ['6', '6']);
+    expect(find.text('Case opened'), findsOneWidget);
+    expect(find.text('Internal note'), findsNWidgets(54));
+    expect(find.bySemanticsLabel('Beginning of case history.'), findsOneWidget);
+    expect(load, findsNothing);
+
+    api.addMessage('internal', 'Appended after paging');
+    await tapText(tester, find.byTooltip('Refresh case'));
+    expect(find.text('Case opened'), findsOneWidget);
+    expect(find.text('Internal note'), findsNWidgets(55));
+  });
+
   testWidgets(
     'a public correction keeps its audience and link through reopening its saved draft',
     (tester) async {

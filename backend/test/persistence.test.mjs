@@ -281,31 +281,82 @@ test('P0 uses real PostgreSQL and independent staff sessions, including restart 
           p50 + 'ms p95=' + p95 + 'ms.');
       });
 
-      await t.test('search, signed pagination, inserts between pages and revocation remain scoped', async () => {
+      await t.test('inbox retains the original order and membership across changes, restart and revocation', async () => {
         const token = primary.token;
-        for (const subject of ['Cracked shelf bracket', 'Cracked acrylic stand']) {
-          await request(base, 'POST', '/v1/cases', { token, key: randomUUID(), data: { ...input, subject }, expected: 201 });
+        const seeded = [];
+        for (const suffix of ['shelf bracket', 'acrylic stand', 'desk panel', 'display carton']) {
+          const created = await request(base, 'POST', '/v1/cases', {
+            token, key: randomUUID(), data: { ...input, subject: 'Fixture ' + suffix }, expected: 201,
+          });
+          seeded.push(created.body.id);
         }
-        const path = '/v1/cases?q=cracked&priority=high&limit=1';
+        const path = '/v1/cases?q=fixture&priority=high&status=open&assignment=unassigned&limit=1';
+        const lead = await session(base, supervisor);
+        const action = (id, data) => request(base, 'POST', '/v1/cases/' + id + '/actions', {
+          token: lead.token, key: randomUUID(), data: { expectedCaseRevision: 1, ...data },
+        });
+        const previouslyExcluded = (await request(base, 'POST', '/v1/cases', {
+          token, key: randomUUID(), data: { ...input, subject: 'Fixture container', priority: 'normal' }, expected: 201,
+        })).body;
+        const fullFirstPage = path.replace('limit=1', 'limit=50');
+        const originalPage = (await request(base, 'GET', fullFirstPage, { token })).body;
+        const originals = originalPage.items.map(item => item.id);
+        assert.deepEqual(new Set(originals), new Set(seeded));
         const firstPage = (await request(base, 'GET', path, { token })).body;
         const ids = [firstPage.items[0].id];
+        assert.equal(ids[0], originals[0]);
+        await action(originals[1], { action: 'assign', assigneeId: primary.session.id });
+        await action(originals[2], { action: 'setPriority', priority: 'urgent' });
+        await action(previouslyExcluded.id, { action: 'setPriority', priority: 'high' });
+        await request(base, 'POST', '/v1/cases/' + originals[3] + '/messages', {
+          token, expected: 201, data: { clientMessageId: randomUUID(), expectedCaseRevision: 1,
+            visibility: 'internal', plainText: 'A newer note on a case that still matches the filters' },
+        });
         const fresh = (await request(base, 'POST', '/v1/cases', { token, key: randomUUID(),
-          data: { ...input, subject: 'Cracked after snapshot' }, expected: 201 })).body;
+          data: { ...input, subject: 'Fixture after snapshot' }, expected: 201 })).body;
         const nextPath = cursor => path + '&cursor=' + encodeURIComponent(cursor);
         let cursor = firstPage.nextCursor;
         assert.ok(cursor);
         await request(base, 'GET', nextPath('x' + cursor), { token, expected: 400 });
         const secondLogin = await session(base, second);
         await request(base, 'GET', nextPath(cursor), { token: secondLogin.token, expected: 400 });
-        await request(base, 'GET', nextPath(cursor).replace('priority=high', 'priority=low'), { token, expected: 400 });
+        for (const [from, to] of [['priority=high', 'priority=low'], ['q=fixture', 'q=other'],
+          ['status=open', 'status=assigned'], ['assignment=unassigned', 'assignment=mine'], ['limit=1', 'limit=2']]) {
+          await request(base, 'GET', nextPath(cursor).replace(from, to), { token, expected: 400 });
+        }
+        const siteLogin = await session(base, otherSite);
+        await request(base, 'GET', nextPath(cursor), { token: siteLogin.token, expected: 400 });
+        const snapshot = JSON.parse(Buffer.from(cursor.split('.')[0], 'base64url')).snapshot;
+        await stopApi(api);
+        await stopPostgres(bin, profile);
+        await startPostgres(bin, profile);
+        api = startApi(profile);
+        await waitReady(api, base);
         while (cursor) {
           const next = (await request(base, 'GET', nextPath(cursor), { token })).body;
+          for (const item of next.items) {
+            if (item.id === originals[1]) assert.equal(item.status, 'assigned');
+            if (item.id === originals[2]) assert.equal(item.priority, 'urgent');
+            if (item.id === originals[3]) assert.equal(item.revision, 2);
+          }
           ids.push(...next.items.map(item => item.id));
           cursor = next.nextCursor;
-          assert.ok(ids.length <= 3);
+          assert.ok(ids.length <= originals.length);
         }
-        assert.equal(new Set(ids).size, 3);
+        assert.deepEqual(ids, originals);
         assert.ok(!ids.includes(fresh.id));
+        await databaseQuery(profile, 'owner', db => db.query(
+          "UPDATE sf.inbox_snapshots SET expires_at = now() - interval '1 second' WHERE id = $1", [snapshot],
+        ));
+        const expired = await request(base, 'GET', nextPath(firstPage.nextCursor), { token, expected: 400 });
+        assert.equal(expired.body.code, 'cursor_expired');
+        const refreshed = (await request(base, 'GET', fullFirstPage, { token })).body;
+        assert.deepEqual(new Set(refreshed.items.map(item => item.id)),
+          new Set([fresh.id, previouslyExcluded.id, originals[0], originals[3]]));
+        const purged = await databaseQuery(profile, 'owner', db => db.query(
+          'SELECT 1 FROM sf.inbox_snapshot_cases WHERE snapshot_id = $1', [snapshot],
+        ));
+        assert.equal(purged.rowCount, 0);
 
         await request(base, 'DELETE', '/v1/session', { token: secondLogin.token, expected: 204 });
         await request(base, 'GET', '/v1/session', { token: secondLogin.token, expected: 401 });
@@ -315,7 +366,10 @@ test('P0 uses real PostgreSQL and independent staff sessions, including restart 
         await request(base, 'GET', '/v1/session', { token: current.token, expected: 401 });
         await session(base, second, 401);
         const recovered = await session(base, updated);
+        const beforeRevocation = (await request(base, 'GET', path, { token: recovered.token })).body.nextCursor;
+        assert.ok(beforeRevocation);
         setup(profile, 'revoke', { owner, agent: { username: second.username } });
+        await request(base, 'GET', nextPath(beforeRevocation), { token: recovered.token, expected: 401 });
         await request(base, 'GET', '/v1/cases/' + receipt.id, { token: recovered.token, expected: 401 });
 
         await databaseQuery(profile, 'owner', async db => {
@@ -388,7 +442,8 @@ test('P0 uses real PostgreSQL and independent staff sessions, including restart 
             ' fingerprint, response) VALUES ($1,$2,$3,$4,$5,$6,$7)',
           [...scope, legacyMessage.clientMessageId, digest(JSON.stringify(['message', legacyMessage])), legacyReceipt]);
         }, upgrade);
-        assert.deepEqual(setup(profile, 'migrate', undefined, 0, { db: upgrade }), { version: 3 });
+        assert.deepEqual(setup(profile, 'migrate', undefined, 0, { target: '3', db: upgrade }), { version: 3 });
+        assert.deepEqual(setup(profile, 'migrate', undefined, 0, { db: upgrade }), { version: 4 });
         await stopApi(api);
         api = startApi(profile, upgrade);
         await waitReady(api, base);
