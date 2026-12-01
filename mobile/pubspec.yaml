@@ -1,7 +1,7 @@
 name: supportflow
-description: Local customer support case intake for Android and iOS.
+description: Staff support cases and conversations for Android and iOS.
 publish_to: none
-version: 0.3.0+3
+version: 0.4.0+5
 environment:
   sdk: '>=3.14.0 <3.15.0'
 dependencies:

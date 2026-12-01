@@ -4,6 +4,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../shared/api.dart';
 import '../../shared/content.dart';
 import '../access/access_controller.dart';
+import '../access/session.dart';
+import 'assignee_picker.dart';
 import 'case_models.dart';
 import 'work_models.dart';
 
@@ -11,10 +13,10 @@ Future<JsonObject?> workDialog(
   BuildContext context,
   WorkAction action,
   CaseSummary item,
-  List<StaffMember> members,
+  Session session,
 ) => showDialog<JsonObject>(
   context: context,
-  builder: (_) => _WorkDialog(action, item, members),
+  builder: (_) => _WorkDialog(action, item, session),
 );
 
 Future<bool> confirmWork(
@@ -43,10 +45,10 @@ Future<bool> confirmWork(
     false;
 
 class _WorkDialog extends ConsumerStatefulWidget {
-  const _WorkDialog(this.action, this.item, this.members);
+  const _WorkDialog(this.action, this.item, this.session);
   final WorkAction action;
   final CaseSummary item;
-  final List<StaffMember> members;
+  final Session session;
 
   @override
   ConsumerState<_WorkDialog> createState() => _WorkDialogState();
@@ -76,11 +78,11 @@ class _WorkDialogState extends ConsumerState<_WorkDialog> {
 
   @override
   Widget build(BuildContext context) {
-    ref.listen(accessProvider, (_, access) {
-      if (access.asData?.value == null) {
-        WidgetsBinding.instance.addPostFrameCallback((_) => _close());
-      }
-    });
+    if (ref.watch(accessProvider).asData?.value?.accessKey !=
+        widget.session.accessKey) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _close());
+      return const SizedBox.shrink();
+    }
     return AlertDialog(
       title: Text(context.copy(widget.action.label)),
       content: Form(
@@ -101,7 +103,9 @@ class _WorkDialogState extends ConsumerState<_WorkDialog> {
   }
 
   void _close() {
-    if (mounted) Navigator.of(context).popUntil((route) => route.isFirst);
+    if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+      Navigator.of(context).pop();
+    }
   }
 
   bool get _canApply => switch (widget.action) {
@@ -111,25 +115,11 @@ class _WorkDialogState extends ConsumerState<_WorkDialog> {
   };
 
   Widget _inputs() => switch (widget.action) {
-    WorkAction.assign =>
-      widget.members.isEmpty
-          ? Text(context.copy(CopyKey.emptyAgentList))
-          : DropdownButtonFormField<String>(
-              isExpanded: true,
-              initialValue: _assignee,
-              decoration: InputDecoration(
-                labelText: context.copy(CopyKey.chooseAgent),
-              ),
-              items: [
-                for (final member in widget.members)
-                  if (member.id != widget.item.assigneeId)
-                    DropdownMenuItem(
-                      value: member.id,
-                      child: Text(member.name, overflow: TextOverflow.ellipsis),
-                    ),
-              ],
-              onChanged: (value) => setState(() => _assignee = value),
-            ),
+    WorkAction.assign => AssigneePicker(
+      widget.session,
+      widget.item,
+      onSelected: (id) => setState(() => _assignee = id),
+    ),
     WorkAction.setPriority => DropdownButtonFormField<Priority>(
       initialValue: _priority,
       isExpanded: true,

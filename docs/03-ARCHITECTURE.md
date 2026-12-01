@@ -66,7 +66,7 @@ sequenceDiagram
 
 ## 3. Data and consistency
 
-[OpenAPI contract](openapi.yaml) · [Version 1 migration](../backend/migrations/001_initial.sql) · [Version 2 migration](../backend/migrations/002_case_work.sql) · [Version 3 migration](../backend/migrations/003_message_corrections.sql) · [Version 4 migration](../backend/migrations/004_inbox_snapshots.sql)
+[OpenAPI contract](openapi.yaml) · [Version 1 migration](../backend/migrations/001_initial.sql) · [Version 2 migration](../backend/migrations/002_case_work.sql) · [Version 3 migration](../backend/migrations/003_message_corrections.sql) · [Version 4 migration](../backend/migrations/004_inbox_snapshots.sql) · [Version 5 migration](../backend/migrations/005_inbox_snapshot_reuse.sql)
 
 ```mermaid
 erDiagram
@@ -85,7 +85,9 @@ JWTs and external issuers are outside this standalone profile. A bearer token is
 
 Case creation validates subject, category, priority and optional text reference. The service derives creator, site and business. Case, history and receipt commit together. An unchanged command returns its original response. A different normalized command under the same operation ID returns 409. An intake lock serializes receipt checks within a site.
 
-The first inbox query uses one PostgreSQL statement snapshot to capture matching IDs in descending update-time and ID order. When there are additional pages, PostgreSQL stores their positions for 15 minutes. Each continuation checks the current staff grant and returns current summaries from the original set. Refresh reapplies the filters to the current data. Version 4 adds snapshot tables without modifying case records. First-page requests reclaim expired snapshots in batches of 16. A process or database restart preserves unexpired cursors when the database and signing secret are retained.
+The first inbox query uses one PostgreSQL statement snapshot to capture matching IDs in descending update-time and ID order. When there are additional pages, PostgreSQL stores their positions for 15 minutes. Version 5 adds a lookup index and a SHA-256 digest of the ordered remaining IDs. Within the same actor, role, site, filters and page size, a transaction lock lets equivalent concurrent opens share one unexpired set. The first page always uses current data. Reuse preserves the original expiry. A change to the remaining membership or ordering creates a new set while earlier cursors remain valid.
+
+Each continuation checks the current staff grant, resolves frozen IDs by primary key, and applies the current business and site before returning summaries. First-page requests reclaim expired snapshots in batches of 16. Restart preserves unexpired cursors when the database and signing secret are retained. Version 4 cursors continue through the update. Version 5 can stay in place during API rollback. [Measured storage and latency](RELEASE-EVIDENCE.md)
 
 Version 2 widens P0 constraints and adds the assignment, audit details, and transcript structures. The runner records a checksum for each migration. A failed migration rolls back. A downgrade would need a restore into a separate profile because a P0 client cannot interpret the P1 case states. The upgrade test starts with version 1 and checks the preserved case, event and receipt. The backup check restores a custom dump into a separate, empty database and rechecks it over HTTP. A real installation needs validated retention, backup custody and a recovery objective. [PostgreSQL 18 dump documentation](https://www.postgresql.org/docs/18/app-pgdump.html)
 
@@ -102,13 +104,25 @@ Version 2 widens P0 constraints and adds the assignment, audit details, and tran
 
 `persistCommand` takes a scoped case row lock. It checks actor and receipt before checking the expected revision, then commits a change, audit event, and receipt in the same transaction. A stale revision requires review. Replaying the identical key and payload returns the original receipt even when a later revision has committed. The secure device work slot holds one pending command or private draft and never submits automatically. [PostgreSQL 18 row locks](https://www.postgresql.org/docs/18/explicit-locking.html#LOCKING-ROWS)
 
-The staff transcript returns a signed after-cursor bound to actor, case and site. The open thread polls every five seconds in foreground and has an explicit continuation when a page has more records. It retains up to 100 recent loaded entries. The SQL `sf.case_public_thread` view excludes internal rows and staff metadata. Its sequence advances only on public entries. Staff history and case revision remain outside that projection. Customer access requires its own authorized case linkage.
+The supervisor assignment dialog searches usernames and pages eligible staff in username and ID order. A search starts at page one, and the current assignee is shown using the case summary. The API checks the current supervisor grant on every page. Assignment rechecks the chosen account under the existing transaction lock and commits once per operation key.
+
+The staff transcript opens on the latest page and exposes earlier and newer navigation. Signed cursors bind the actor, case and site to a sequence boundary. All pages render in ascending order. The client keeps at most 100 entries, evicts whole pages at the opposite end, and preserves the position of a visible entry when it stays in the window. Foreground polling checks access while browsing earlier entries and appends new entries at the latest end. Legacy forward reads still begin at the oldest entry. The SQL `sf.case_public_thread` view excludes internal rows and staff metadata. Its sequence advances only on public entries. Staff history and case revision remain outside that projection. Customer access requires its own authorized case linkage.
 
 Case details return the latest 50 staff history events and a continuation when older events exist. The continuation checks current staff access and the case scope, then uses a strict revision boundary to retrieve older entries. Flutter prepends each page in revision order and retains the cursor after a recoverable request failure.
 
 Version 3 adds a nullable `corrects_message_id`. Corrections append a new row, retain the original author and text, and have a separate receipt. A composite foreign key binds the correction target to the same business, site, case, and visibility. The service permits the original author or a site supervisor. Staff see the target's entry number. The public view includes a correction link only when both entries are public. Saved corrections retain the link and audience in the secure local work slot and require explicit submission. [PostgreSQL foreign keys](https://www.postgresql.org/docs/18/ddl-constraints.html#DDL-CONSTRAINTS-FK) · [PostgreSQL view replacement](https://www.postgresql.org/docs/18/sql-createview.html)
 
 ## 4. Permissions, egress, and operations
+
+### V7 Android release transport
+
+| Capability | Owner | Acceptance and evidence |
+| --- | --- | --- |
+| Release HTTPS | Flutter `apiProvider`, Android Gradle, Node `main.ts` | The build provides one public DNS HTTPS origin. The release client uses standard certificate and hostname verification, sends the bearer and operation key to that origin, rejects redirects, and keeps the existing time and response bounds. Android release denies cleartext. Debug defaults to its existing loopback adapter. |
+| Staff and database authority | Node `identity.ts`, `db.ts`, migrations | TLS ingress retains the staff-only Argon2 enrollment and scoped PostgreSQL session model. Operator migration and API roles are separate. Remote database configuration requires verified TLS. Current authorization is checked before cursor continuation or replay. |
+| Recovery and outage | Flutter thread, operation stores, PostgreSQL | Temporary errors preserve recovery state and reduce polling until the next successful read. An authoritative denial conceals the private thread. Migration 005 is additive. Restore and restart evidence is in the release record. |
+
+The Node TLS profile can run on a compatible host with explicit egress and protected signing, database and cursor settings. Internet-facing ingress limits, backup scheduling, hosted availability, and alert delivery remain operational gates. [Deployment and recovery](INFRASTRUCTURE-AND-COST.md) · [Verification](RELEASE-EVIDENCE.md)
 
 | Actor | Sign in and see own session | Read/create/list cases | Enroll/recover/revoke |
 | --- | --- | --- | --- |
@@ -119,7 +133,7 @@ Version 3 adds a nullable `corrects_message_id`. Corrections append a new row, r
 | Expired or revoked staff | Session denied | Denied | Denied |
 | Customer | Outside P0 | Outside P0 | Outside P0 |
 
-The service endpoint never returns case data across site/business boundaries. Unavailable details use the same 404 for unknown and out-of-scope IDs. The device clears its token and scoped draft at sign-out or detected revocation. The UI covers case content while backgrounded and checks the session before uncovering it. Offline sign-out can clear the device without confirming remote revocation. Pending create warnings explain that signing out discards the local retry key.
+The service endpoint never returns case data across site/business boundaries. Unavailable details use the same 404 for unknown and out-of-scope IDs. The device clears its token and scoped draft at sign-out or detected revocation. The UI covers case content while backgrounded and revalidates the session and open transcript on return. A current thread denial removes entries, composer text, correction targets and case controls. A temporary foreground network or server failure retains the authorized view. Successful session refresh applies current roles and site scope. When the authenticated site changes, the app hides the old workspace, clears the inaccessible site's local draft and work slot, and moves the draft pointer to the current site before revealing it. Asynchronous results apply to their originating session, case and request generation. Local credential removal checks the expected token before clearing the vault. Offline sign-out can clear the device without confirming remote revocation. Pending create warnings explain that signing out discards the local retry key.
 
 | Data | Destination | Retention/control |
 | --- | --- | --- |

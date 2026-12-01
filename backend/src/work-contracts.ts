@@ -82,10 +82,17 @@ export function messageInput(input: unknown) {
 
 export function threadQuery(query: URLSearchParams) {
   const keys = [...query.keys()];
-  if (new Set(keys).size !== keys.length || keys.some(key => key !== 'limit' && key !== 'after')) {
+  if (new Set(keys).size !== keys.length || keys.some(key => !['limit', 'after', 'before', 'latest'].includes(key))) {
     throw new ApiError(400, 'invalid_query');
   }
   const limit = query.get('limit') ?? '25';
   if (!/^(?:[1-9]|[1-4][0-9]|50)$/.test(limit)) throw new ApiError(400, 'invalid_query');
-  return { limit: Number(limit), cursor: query.get('after') };
+  const after = query.get('after');
+  const before = query.get('before');
+  const latest = query.get('latest');
+  if ((latest !== null && latest !== 'true') ||
+      [after, before, latest].filter(value => value !== null).length > 1) {
+    throw new ApiError(400, 'invalid_query');
+  }
+  return { limit: Number(limit), cursor: after ?? before, backwards: before !== null || latest !== null };
 }

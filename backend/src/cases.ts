@@ -65,9 +65,11 @@ export async function readCase(client: PoolClient, actor: Principal, id: string,
 
 type Filters = ReturnType<typeof listInput>;
 type Cursor = { snapshot: string; position: number };
-type PositionedCase = Case & { position: number };
+type PositionedCase = Case & { position: number; snapshotId?: string | null };
 
-async function startInbox(client: PoolClient, actor: Principal, filters: Filters, cursor: Cursor) {
+async function startInbox(client: PoolClient, actor: Principal, filters: Filters, reuseKey: string) {
+  // Take this lock before observing membership so concurrent opens see a committed equivalent snapshot.
+  await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', ['inbox:' + reuseKey]);
   // Reclaim a bounded batch without waiting on another request's cleanup.
   await client.query(
     'DELETE FROM sf.inbox_snapshots WHERE id IN (' +
@@ -75,37 +77,53 @@ async function startInbox(client: PoolClient, actor: Principal, filters: Filters
       ' ORDER BY expires_at LIMIT 16 FOR UPDATE SKIP LOCKED)',
   );
   // One statement observes one version of membership and order, including the returned page.
-  return (await client.query<PositionedCase>(`
+  return (await client.query<PositionedCase & { snapshotId: string | null }>(`
     WITH eligible AS MATERIALIZED (
       SELECT id AS case_id, row_number() OVER (ORDER BY updated_at DESC, id DESC)::integer AS position
       FROM sf.cases WHERE ${byScope}
         AND ($4 = '' OR strpos(lower(subject), lower($4)) > 0)
         AND ($5 = '' OR priority = $5) AND ($6 = '' OR status = $6)
         AND ($7 = '' OR ($7 = 'mine' AND assignee_id = $3) OR ($7 = 'unassigned' AND assignee_id IS NULL))
+    ), membership AS (
+      SELECT sha256(convert_to(string_agg(case_id::text, ',' ORDER BY position), 'UTF8')) AS fingerprint
+      FROM eligible WHERE position > $9
+    ), reused AS (
+      SELECT s.id FROM sf.inbox_snapshots s CROSS JOIN membership
+      WHERE s.reuse_key = $10 AND s.membership_digest = membership.fingerprint
+        AND s.business_id = $1 AND s.site_id = $2 AND s.actor_id = $3
+        AND s.expires_at > statement_timestamp()
+      ORDER BY s.expires_at DESC LIMIT 1
     ), snapshot AS (
-      INSERT INTO sf.inbox_snapshots (id, business_id, site_id, actor_id, expires_at)
-      SELECT $8, $1, $2, $3, statement_timestamp() + interval '15 minutes'
-      WHERE EXISTS (SELECT 1 FROM eligible WHERE position > $9)
+      INSERT INTO sf.inbox_snapshots (id, business_id, site_id, actor_id, expires_at, reuse_key, membership_digest)
+      SELECT $8, $1, $2, $3, statement_timestamp() + interval '15 minutes', $10, fingerprint
+      FROM membership WHERE fingerprint IS NOT NULL AND NOT EXISTS (SELECT 1 FROM reused)
       RETURNING id
     ), frozen AS (
       INSERT INTO sf.inbox_snapshot_cases (snapshot_id, position, case_id)
       SELECT snapshot.id, position, case_id FROM snapshot CROSS JOIN eligible WHERE position > $9
     )
-    SELECT ${caseProjection}, position FROM eligible JOIN sf.cases ON cases.id = eligible.case_id
+    SELECT ${caseProjection}, position, COALESCE((SELECT id FROM reused), (SELECT id FROM snapshot)) AS "snapshotId"
+    FROM eligible JOIN sf.cases ON cases.id = eligible.case_id
     WHERE position <= ($9::integer + 1) ORDER BY position`,
     [actor.businessId, actor.siteId, actor.id, filters.search, filters.priority, filters.status ?? '',
-      filters.assignment ?? '', cursor.snapshot, filters.limit],
+      filters.assignment ?? '', randomUUID(), filters.limit, reuseKey],
   )).rows;
 }
 
 async function continueInbox(client: PoolClient, actor: Principal, limit: number, cursor: Cursor) {
+  // Resolve each ID by primary key before applying scope, avoiding a per-entry site index scan.
   const { rows } = await client.query<PositionedCase | { position: null }>(`
     SELECT page.* FROM sf.inbox_snapshots snapshot
     LEFT JOIN LATERAL (
-      SELECT ${caseProjection}, position
-      FROM sf.inbox_snapshot_cases entry JOIN sf.cases ON cases.id = entry.case_id
-      WHERE entry.snapshot_id = snapshot.id AND cases.business_id = $2 AND cases.site_id = $3
-        AND position > $5 ORDER BY position LIMIT $6
+      SELECT scoped.*, entry.position
+      FROM sf.inbox_snapshot_cases entry
+      CROSS JOIN LATERAL (
+        SELECT ${caseProjection}
+        FROM (SELECT * FROM sf.cases WHERE id = entry.case_id LIMIT 1) cases
+        WHERE cases.business_id = $2 AND cases.site_id = $3
+      ) scoped
+      WHERE entry.snapshot_id = $1 AND entry.position > $5
+      ORDER BY entry.position LIMIT $6
     ) page ON true
     WHERE snapshot.id = $1 AND snapshot.business_id = $2 AND snapshot.site_id = $3
       AND snapshot.actor_id = $4 AND snapshot.expires_at > statement_timestamp()
@@ -121,16 +139,18 @@ export async function listCases(client: PoolClient, actor: Principal, filters: F
   requireAgent(actor);
   const binding = ['inbox-snapshot', actor.businessId, actor.siteId, actor.id, filters.search, filters.priority,
     filters.status, filters.assignment, filters.limit];
-  const cursor = filters.cursor === null
-    ? { snapshot: randomUUID(), position: 0 }
-    : decodeCursor<Cursor>(key, binding, filters.cursor);
-  const results = filters.cursor === null
-    ? await startInbox(client, actor, filters, cursor)
-    : await continueInbox(client, actor, filters.limit, cursor);
+  const cursor = filters.cursor === null ? null : decodeCursor<Cursor>(key, binding, filters.cursor);
+  const results = cursor
+    ? await continueInbox(client, actor, filters.limit, cursor)
+    : await startInbox(client, actor, filters, digest(JSON.stringify([...binding, actor.role])));
+  const snapshot = cursor?.snapshot ?? results[0]?.snapshotId;
   const page = results.slice(0, filters.limit);
   const last = page.at(-1);
-  const nextCursor = results.length > filters.limit && last
-    ? encodeCursor(key, binding, { ...cursor, position: last.position })
+  const nextCursor = results.length > filters.limit && last && snapshot
+    ? encodeCursor(key, binding, { snapshot, position: last.position })
     : null;
-  return { items: page.map(({ position: _position, ...item }) => item), nextCursor };
+  return {
+    items: page.map(({ position: _position, snapshotId: _snapshot, ...item }) => item),
+    nextCursor,
+  };
 }

@@ -7,13 +7,15 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from 'pg';
+import { accountLock } from '../src/identity.ts';
 import { createProfile, dbUrl, freePort, hex, initializeDatabase, startPostgres, stopPostgres } from './local-postgres.mjs';
 
 const bin = process.env.SF_PG_BIN;
 const serial = process.argv[2];
 const apk = process.argv[3];
 const historyOnly = process.argv[4] === '--history-only';
-const previousApk = historyOnly ? undefined : process.argv[4];
+const threadDenialOnly = process.argv[4] === '--thread-denial-only';
+const previousApk = historyOnly || threadDenialOnly ? undefined : process.argv[4];
 const adb = join(process.env.ANDROID_HOME ?? '', 'platform-tools', 'adb.exe');
 const packageId = 'local.supportflow.supportflow.dev';
 const activity = packageId + '/local.supportflow.supportflow.MainActivity';
@@ -314,6 +316,60 @@ async function verifyCaseHistory() {
   console.log('Verified: Android exposed the Load earlier action and reached intake on the 55-event case.');
 }
 
+async function verifyThreadDenial(profile) {
+  async function post(path, body, expected, headers = {}) {
+    const reply = await fetch(base + path, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(reply.status, expected);
+    return reply.json();
+  }
+
+  const author = await post('/v1/session', first, 201);
+  const viewer = await post('/v1/session', second, 201);
+  const headers = { authorization: 'Bearer ' + author.token };
+  const subject = 'Synthetic denied thread case';
+  const original = 'Private diagnostic sample';
+  const { id } = await post('/v1/cases', { subject, category: 'other', priority: 'normal' }, 201,
+    { ...headers, 'idempotency-key': randomUUID() });
+  await post('/v1/cases/' + id + '/messages', {
+    visibility: 'internal', plainText: original, clientMessageId: randomUUID(), expectedCaseRevision: 1,
+  }, 201, headers);
+  await signIn(second);
+  await tap(subject);
+  await tap('Thread');
+  await visible(original);
+  const composer = 'Unsubmitted private draft';
+  await field(0, composer);
+  device('shell', 'input', 'keyevent', '4');
+  await visible(composer);
+
+  const client = new Client({ connectionString: dbUrl(profile, 'owner'), connectionTimeoutMillis: 2000 });
+  await client.connect();
+  try {
+    await client.query('BEGIN');
+    await accountLock(client, viewer.session.id);
+    const targetSite = randomUUID();
+    await client.query("INSERT INTO sf.sites VALUES ($1, $2, 'Synthetic East Desk')",
+      [viewer.session.businessId, targetSite]);
+    assert.equal((await client.query('UPDATE sf.accounts SET site_id = $1 WHERE id = $2',
+      [targetSite, viewer.session.id])).rowCount, 1);
+    await client.query('COMMIT');
+  } finally {
+    await client.end();
+  }
+  const deniedAt = performance.now();
+  await visible('This case is unavailable.');
+  const nodes = ui();
+  for (const label of [original, composer, 'Record entry']) {
+    assert.equal(findLabel(nodes, label), undefined);
+  }
+  assert.equal(nodes.some(node => node.class === 'android.widget.EditText'), false);
+  console.log('Verified: Android concealed the open thread and composer after the site changed (' +
+    (performance.now() - deniedAt).toFixed(0) + ' ms including accessibility snapshots).');
+}
+
 assert.equal(device('emu', 'avd', 'name').split(/[\r\n]+/)[0], 'SupportFlow_V3_QA',
   'Use the disposable SupportFlow AVD.');
 assert.ok(!device('reverse', '--list').includes('tcp:' + port), 'The verification port is mapped already.');
@@ -345,6 +401,8 @@ try {
   if (historyOnly) {
     await signIn(supervisor);
     await verifyCaseHistory();
+  } else if (threadDenialOnly) {
+    await verifyThreadDenial(profile);
   } else {
     await verifyInstalledStaffWorkflow();
   }

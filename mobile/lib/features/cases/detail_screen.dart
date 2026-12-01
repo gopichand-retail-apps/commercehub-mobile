@@ -27,7 +27,7 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
   bool _thread = false;
   int _threadKey = 0;
   CaseHistoryPage? _loadedHistory;
-  ApiFailure? _historyDenied;
+  ApiFailure? _caseDenial;
   CopyKey? _historyError;
   bool _loadingEarlier = false;
 
@@ -50,6 +50,7 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
     final cursor = visible.cursor;
     if (cursor == null || _loadingEarlier) return;
     final session = widget.session;
+    final caseId = widget.id;
     setState(() {
       _loadingEarlier = true;
       _historyError = null;
@@ -57,8 +58,8 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
     try {
       final earlier = await ref
           .read(casesRepositoryProvider)
-          .earlier(session, widget.id, cursor);
-      if (!_ownsHistoryRequest(session)) return;
+          .earlier(session, caseId, cursor);
+      if (!_ownsRequest(session, caseId)) return;
       if (earlier.events.last.revision + 1 != visible.events.first.revision ||
           earlier.cursor == cursor) {
         throw const ApiFailure('invalid_response');
@@ -70,14 +71,11 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
         ], earlier.cursor);
       });
     } on ApiFailure catch (error) {
-      if (!_ownsHistoryRequest(session)) return;
+      if (!_ownsRequest(session, caseId)) return;
       if (error.status == 401) {
-        await ref.read(accessProvider.notifier).accessLost();
+        await ref.read(accessProvider.notifier).accessLost(session);
       } else if (error.status == 403 || error.status == 404) {
-        setState(() {
-          _loadedHistory = null;
-          _historyDenied = error;
-        });
+        _denyCase(error);
       } else {
         setState(
           () => _historyError = error.code == 'invalid_cursor'
@@ -90,8 +88,15 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
     }
   }
 
-  bool _ownsHistoryRequest(Session session) =>
-      mounted && ref.read(accessProvider).asData?.value?.token == session.token;
+  bool _ownsRequest(Session session, String caseId) =>
+      mounted &&
+      widget.id == caseId &&
+      ref.read(accessProvider).asData?.value?.accessKey == session.accessKey;
+
+  void _denyCase(ApiFailure error) => setState(() {
+    _loadedHistory = null;
+    _caseDenial = error;
+  });
 
   void _refresh() {
     if (_historyError == CopyKey.historyRefresh) {
@@ -103,28 +108,36 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
     ref.invalidate(caseDetailProvider(widget.id));
   }
 
-  Future<void> _retryDeniedHistory() async {
+  Future<void> _retryDeniedCase() async {
+    final session = widget.session;
+    final caseId = widget.id;
     try {
-      final provider = caseDetailProvider(widget.id);
+      final provider = caseDetailProvider(caseId);
       ref.invalidate(provider);
       await ref.read(provider.future);
-      if (mounted) setState(() => _historyDenied = null);
+      if (_ownsRequest(session, caseId)) setState(() => _caseDenial = null);
     } on ApiFailure catch (error) {
-      if (mounted) setState(() => _historyDenied = error);
+      if (_ownsRequest(session, caseId)) _denyCase(error);
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final session = widget.session;
     final provider = caseDetailProvider(widget.id);
     final detail = ref.watch(provider);
     ref.listen(provider, (_, value) {
-      if (value.asError?.error case ApiFailure(status: 401)) {
-        ref.read(accessProvider.notifier).accessLost();
+      if (!_ownsRequest(session, widget.id)) return;
+      if (value.asError?.error case final ApiFailure error) {
+        if (error.status == 401) {
+          ref.read(accessProvider.notifier).accessLost(session);
+        } else if (error.status == 403 || error.status == 404) {
+          _denyCase(error);
+        }
       }
     });
-    if (_historyDenied case final denial?) {
-      return FailurePanel(error: denial, onRetry: _retryDeniedHistory);
+    if (_caseDenial case final denial?) {
+      return FailurePanel(error: denial, onRetry: _retryDeniedCase);
     }
     return detail.when(
       loading: () => const BusyIndicator(),
@@ -161,7 +174,8 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
                 ? ThreadScreen(
                     widget.session,
                     value.item,
-                    key: ValueKey(_threadKey),
+                    onDenied: _denyCase,
+                    key: ValueKey((_threadKey, session.role)),
                   )
                 : _detailBody(value),
           ),

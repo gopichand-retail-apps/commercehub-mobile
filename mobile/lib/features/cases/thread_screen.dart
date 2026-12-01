@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 
+import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -17,7 +18,13 @@ import 'work_models.dart';
 import 'work_repository.dart';
 
 class ThreadScreen extends ConsumerStatefulWidget {
-  const ThreadScreen(this.session, this.item, {super.key});
+  const ThreadScreen(
+    this.session,
+    this.item, {
+    required this.onDenied,
+    super.key,
+  });
+  final ValueChanged<ApiFailure> onDenied;
   final Session session;
   final CaseSummary item;
 
@@ -28,32 +35,48 @@ class ThreadScreen extends ConsumerStatefulWidget {
 class _ThreadScreenState extends ConsumerState<ThreadScreen> {
   final _composer = TextEditingController();
   final _composerFocus = FocusNode();
-  List<ThreadEntry> _entries = const [];
+  final _scroll = ScrollController();
+  final _entryKeys = <int, GlobalKey>{};
+  List<ThreadPage> _pages = const [];
+  Iterable<ThreadEntry> get _entries => _pages.expand((page) => page.items);
+  String? get _earlier => _pages.firstOrNull?.previousCursor;
   Audience _audience = Audience.internal;
   CorrectionTarget? _correction;
   String? _cursor;
   CopyKey? _error, _composeNotice;
   late final Timer _poll;
+  Timer? _pollCooldown;
+  int _pollDelaySeconds = 1;
   late final AppLifecycleListener _lifecycle;
   int _latestRevision = 0;
+  int _generation = 0;
+  int _readGeneration = 0;
   bool _hasMore = false;
   bool _reading = false;
   bool _sending = false;
   bool _paused = false;
+  bool _resumeChecking = false;
   bool _initializedDraft = false;
 
   @override
   void initState() {
     super.initState();
     _lifecycle = AppLifecycleListener(
-      onHide: () => _paused = true,
+      onHide: () {
+        _paused = true;
+        _readGeneration++;
+        _reading = false;
+      },
       onResume: () {
         _paused = false;
-        if (!_hasMore) _load();
+        setState(() => _resumeChecking = true);
+        _load(verifyOnly: _cursor != null);
       },
     );
     _poll = Timer.periodic(const Duration(seconds: 5), (_) {
-      if (!_hasMore && !_paused) _load();
+      if (!_paused && _pollCooldown?.isActive != true) {
+        _load(verifyOnly: _hasMore);
+      }
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _load();
@@ -64,45 +87,164 @@ class _ThreadScreenState extends ConsumerState<ThreadScreen> {
   void dispose() {
     _lifecycle.dispose();
     _poll.cancel();
+    _pollCooldown?.cancel();
     _composer.dispose();
+    _scroll.dispose();
     _composerFocus.dispose();
     super.dispose();
   }
 
-  Future<void> _load({bool reset = false}) async {
+  Future<void> _load({
+    bool reset = false,
+    bool earlier = false,
+    bool verifyOnly = false,
+  }) async {
     if (_reading || _paused) return;
+    final session = widget.session;
+    final caseId = widget.item.id;
+    final generation = _generation;
+    final read = ++_readGeneration;
+    final latest = reset || _cursor == null;
+    bool ownsRead() =>
+        read == _readGeneration && _owns(session, caseId, generation);
     setState(() => _reading = true);
     try {
       final page = await ref
           .read(caseWorkRepositoryProvider)
-          .thread(widget.session, widget.item.id, reset ? null : _cursor);
-      if (!mounted) return;
-      final records = [
-        ...(reset ? const <ThreadEntry>[] : _entries),
-        ...page.items,
-      ];
+          .thread(
+            session,
+            caseId,
+            after: latest || earlier ? null : _cursor,
+            before: earlier ? _earlier : null,
+            latest: latest,
+            verifyOnly: verifyOnly,
+          );
+      if (!ownsRead()) return;
+      if (!verifyOnly) _merge(page, latest: latest, earlier: earlier);
+      _pollCooldown?.cancel();
+      _pollDelaySeconds = 1;
       setState(() {
-        _entries = records
-            .skip(max(0, records.length - 100))
-            .toList(growable: false);
-        _cursor = page.cursor;
-        _hasMore = page.hasMore;
         _latestRevision = page.caseRevision;
         _error = null;
+        _resumeChecking = false;
       });
-      if (page.caseRevision > widget.item.revision) {
-        refreshCase(ref, widget.item.id);
-      }
+      if (page.caseRevision > widget.item.revision) refreshCase(ref, caseId);
     } catch (error) {
-      if (mounted) await _failure(error);
+      if (ownsRead()) {
+        if (error is ApiFailure && (error.uncertain || error.status == 429)) {
+          _pollDelaySeconds = error.status == 429
+              ? 60
+              : min(_pollDelaySeconds * 2, 60);
+          // Let the ordinary interval handle brief disconnects.
+          if (_pollDelaySeconds > 5) {
+            _pollCooldown?.cancel();
+            _pollCooldown = Timer(Duration(seconds: _pollDelaySeconds), () {});
+          }
+        }
+        await _failure(error, session);
+      }
     } finally {
-      if (mounted) setState(() => _reading = false);
+      if (ownsRead()) setState(() => _reading = false);
     }
   }
 
-  Future<void> _failure(Object error, {bool reading = true}) async {
-    if (error is ApiFailure && error.status == 401) {
-      await ref.read(accessProvider.notifier).accessLost();
+  void _merge(ThreadPage page, {required bool latest, required bool earlier}) {
+    final first = page.items.firstOrNull?.sequence;
+    final last = page.items.lastOrNull?.sequence;
+    final oldFirst = _pages.firstOrNull?.items.first.sequence;
+    final oldLast = _pages.lastOrNull?.items.last.sequence;
+    if (!latest &&
+        (earlier
+            ? last == null || last + 1 != oldFirst
+            : first != null && oldLast != null && first != oldLast + 1)) {
+      throw const ApiFailure('invalid_response');
+    }
+    final pages = [
+      if (!latest && !earlier) ..._pages,
+      if (page.items.isNotEmpty) page,
+      if (!latest && earlier) ..._pages,
+    ];
+    final entries = pages.expand((item) => item.items);
+    var count = entries.length;
+    var hasMore = earlier ? _hasMore : page.hasMore;
+    while (count > 100) {
+      count -= pages.removeAt(earlier ? pages.length - 1 : 0).items.length;
+      if (earlier) hasMore = true;
+    }
+    final anchor = latest ? null : _anchor(entries);
+    setState(() {
+      _pages = pages;
+      _cursor = pages.lastOrNull?.cursor ?? page.cursor;
+      _hasMore = hasMore;
+      final retained = entries.map((entry) => entry.sequence).toSet();
+      _entryKeys.removeWhere((sequence, _) => !retained.contains(sequence));
+    });
+    if (anchor != null) {
+      final (sequence, inset) = anchor;
+      _restoreAnchor(sequence, inset);
+    } else if (latest && page.previousCursor != null && last != null) {
+      _restoreAnchor(last, 0);
+    }
+  }
+
+  (int, double)? _anchor(Iterable<ThreadEntry> retained) {
+    if (!_scroll.hasClients) return null;
+    final candidates = retained
+        .map((entry) => (entry.sequence, _entryOffset(entry.sequence)))
+        .where((candidate) => candidate.$2 != null);
+    for (final (sequence, offset) in candidates) {
+      if (offset! >= _scroll.offset) return (sequence, offset - _scroll.offset);
+    }
+    final last = candidates.lastOrNull;
+    return last == null ? null : (last.$1, last.$2! - _scroll.offset);
+  }
+
+  double? _entryOffset(int sequence) {
+    final render = _entryKeys[sequence]?.currentContext?.findRenderObject();
+    if (render == null || !render.attached) return null;
+    return RenderAbstractViewport.maybeOf(render)
+        ?.getOffsetToReveal(render, 0)
+        .offset;
+  }
+
+  void _restoreAnchor(int sequence, double inset) {
+    final generation = _generation;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || generation != _generation || !_scroll.hasClients) return;
+      final offset = _entryOffset(sequence);
+      if (offset == null) return;
+      final position = _scroll.position;
+      final target = (offset - inset).clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      if ((target - position.pixels).abs() > 0.5) _scroll.jumpTo(target);
+    });
+  }
+
+  bool _owns(Session session, String caseId, int generation) =>
+      mounted &&
+      _generation == generation &&
+      widget.item.id == caseId &&
+      ref.read(accessProvider).asData?.value?.accessKey == session.accessKey;
+
+  Future<void> _failure(
+    Object error,
+    Session session, {
+    bool reading = true,
+  }) async {
+    if (error is ApiFailure &&
+        (error.status == 401 || error.status == 403 || error.status == 404)) {
+      _generation++;
+      _pages = const [];
+      _composer.clear();
+      _composerFocus.unfocus();
+      _correction = null;
+      if (error.status == 401) {
+        await ref.read(accessProvider.notifier).accessLost(session);
+      } else {
+        widget.onDenied(error);
+      }
     } else {
       setState(() {
         if (reading) {
@@ -116,6 +258,9 @@ class _ThreadScreenState extends ConsumerState<ThreadScreen> {
 
   Future<void> _record({required bool draft}) async {
     if (_sending) return;
+    final session = widget.session;
+    final caseId = widget.item.id;
+    final generation = _generation;
     final text = _composer.text.trim();
     final revision = max(_latestRevision, widget.item.revision);
     if (text.isEmpty || text.runes.length > 800) {
@@ -131,12 +276,12 @@ class _ThreadScreenState extends ConsumerState<ThreadScreen> {
       final repository = ref.read(caseWorkRepositoryProvider);
       if (draft) {
         await repository.keepDraft(
-          widget.session,
-          widget.item.id,
+          session,
+          caseId,
           text,
           correction: _correction,
         );
-        if (mounted) {
+        if (_owns(session, caseId, generation)) {
           setState(() {
             _audience = _correction?.audience ?? Audience.internal;
             _composeNotice = CopyKey.draft;
@@ -152,39 +297,39 @@ class _ThreadScreenState extends ConsumerState<ThreadScreen> {
             )) {
           return;
         }
-        if (!mounted ||
-            ref.read(accessProvider).asData?.value?.token !=
-                widget.session.token) {
+        if (!_owns(session, caseId, generation)) {
           return;
         }
         await repository.submit(
-          widget.session,
-          CaseOperation(widget.item.id, CommandKind.message, {
+          session,
+          CaseOperation(caseId, CommandKind.message, {
             'plainText': text,
             'visibility': _audience.name,
             'expectedCaseRevision': revision,
             ...?_correction?.fields,
           }),
         );
-        if (mounted) {
+        if (_owns(session, caseId, generation)) {
           _composer.clear();
           setState(() {
             _audience = Audience.internal;
             _correction = null;
             _composeNotice = CopyKey.messageRecorded;
           });
-          await _load();
+          await _load(reset: _hasMore);
         }
       }
     } catch (error) {
-      if (mounted) {
-        await _failure(error, reading: false);
-        if (mounted && error is ApiFailure && error.code == 'stale_revision') {
-          await _load();
+      if (_owns(session, caseId, generation)) {
+        await _failure(error, session, reading: false);
+        if (_owns(session, caseId, generation) &&
+            error is ApiFailure &&
+            error.code == 'stale_revision') {
+          await _load(reset: _hasMore);
         }
       }
     } finally {
-      if (mounted) {
+      if (_owns(session, caseId, generation)) {
         ref.invalidate(savedWorkProvider);
         setState(() => _sending = false);
       }
@@ -193,71 +338,119 @@ class _ThreadScreenState extends ConsumerState<ThreadScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final saved = ref.watch(savedWorkProvider);
-    if (saved.hasValue && !_initializedDraft) {
+    if (_resumeChecking) {
+      return _error == null
+          ? const BusyIndicator()
+          : Column(
+              children: [
+                InlineNotice(context.copy(_error!), error: true),
+                OutlinedButton(
+                  onPressed: _reading
+                      ? null
+                      : () => _load(verifyOnly: _cursor != null),
+                  child: Text(context.copy(CopyKey.retry)),
+                ),
+              ],
+            );
+    }
+    final saved = ref.watch(savedWorkProvider).asData;
+    final slot = saved?.value;
+    if (_cursor != null && saved != null && !_initializedDraft) {
+      final session = widget.session;
+      final caseId = widget.item.id;
+      final generation = _generation;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && !_initializedDraft) _restoreComposer(saved.value);
+        if (_owns(session, caseId, generation) && !_initializedDraft) {
+          _restoreComposer(slot);
+        }
       });
     }
-    final slot = saved.value;
     final editable =
-        saved.hasValue &&
+        saved != null &&
         !_sending &&
         (slot == null ||
             (!slot.pending &&
                 slot.caseId == widget.item.id &&
                 slot.kind == CommandKind.message));
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
+    return Column(
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                widget.item.subject,
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-            ),
-            IconButton(
-              onPressed: _reading ? null : () => _load(reset: true),
-              tooltip: context.copy(CopyKey.refreshThread),
-              icon: const Icon(Icons.refresh),
-            ),
-          ],
-        ),
+        if (_earlier != null || _hasMore)
+          Wrap(
+            spacing: 8,
+            children: [
+              if (_earlier != null)
+                OutlinedButton(
+                  onPressed: _reading ? null : () => _load(earlier: true),
+                  child: Text(context.copy(CopyKey.earlierEntries)),
+                ),
+              if (_hasMore)
+                OutlinedButton(
+                  onPressed: _reading ? null : _load,
+                  child: Text(context.copy(CopyKey.moreEntries)),
+                ),
+            ],
+          ),
         if (_error case final error?)
           InlineNotice(context.copy(error), error: true),
-        if (_reading && _entries.isEmpty && _cursor == null)
-          const LinearProgressIndicator(),
-        if (_entries.isEmpty && _cursor != null)
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: Text(context.copy(CopyKey.noMessages)),
-          ),
-        for (final entry in _entries)
-          ThreadEntryCard(
-            entry,
-            onCorrect:
-                editable &&
-                    widget.item.status != CaseStatus.resolved &&
-                    (entry.senderId == widget.session.id ||
-                        widget.session.isSupervisor)
-                ? () => _correct(entry)
-                : null,
-          ),
-        if (_hasMore)
-          OutlinedButton(
-            onPressed: _reading ? null : _load,
-            child: Text(context.copy(CopyKey.moreEntries)),
-          ),
-        const Divider(height: 32),
-        if (widget.item.status == CaseStatus.resolved)
-          Text(context.copy(CopyKey.resolvedThread))
-        else
-          _editor(editable),
+        Expanded(child: _transcript(editable)),
       ],
     );
   }
+
+  Widget _transcript(bool editable) => ListView(
+    controller: _scroll,
+    padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
+    children: [
+      Row(
+        children: [
+          Expanded(
+            child: Text(
+              widget.item.subject,
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+          ),
+          IconButton(
+            onPressed: _reading ? null : () => _load(reset: true),
+            tooltip: context.copy(CopyKey.refreshThread),
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
+      ),
+      if (_reading && _entries.isEmpty && _cursor == null)
+        const LinearProgressIndicator(),
+      if (_entries.isEmpty && _cursor != null)
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: Text(context.copy(CopyKey.noMessages)),
+        ),
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final entry in _entries)
+            KeyedSubtree(
+              key: _entryKeys.putIfAbsent(entry.sequence, GlobalKey.new),
+              child: ThreadEntryCard(
+                entry,
+                onCorrect:
+                    editable &&
+                        widget.item.status != CaseStatus.resolved &&
+                        (entry.senderId == widget.session.id ||
+                            widget.session.isSupervisor)
+                    ? () => _correct(entry)
+                    : null,
+              ),
+            ),
+        ],
+      ),
+      if (_cursor != null) const Divider(height: 32),
+      if (_cursor == null)
+        const SizedBox.shrink()
+      else if (widget.item.status == CaseStatus.resolved)
+        Text(context.copy(CopyKey.resolvedThread))
+      else
+        _editor(editable),
+    ],
+  );
 
   void _restoreComposer(CaseOperation? slot) {
     _initializedDraft = true;

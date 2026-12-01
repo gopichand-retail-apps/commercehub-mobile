@@ -31,6 +31,16 @@ class Session {
   final StaffRole role;
   final DateTime expiresAt;
 
+  (String, String) get scopeKey => (token, draftKey);
+  ((String, String), StaffRole) get accessKey => (scopeKey, role);
+
+  bool hasSameProfile(Session other) =>
+      accessKey == other.accessKey &&
+      username == other.username &&
+      businessName == other.businessName &&
+      siteName == other.siteName &&
+      expiresAt == other.expiresAt;
+
   String get draftKey => 'case-draft:$businessId:$siteId:$id';
   bool get canWorkCases => role != StaffRole.owner;
   bool get isSupervisor => role == StaffRole.supervisor;

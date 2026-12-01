@@ -3,18 +3,18 @@ import { randomUUID } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 
-function dropResponse(base, path, token, data) {
+export function dropResponse(base, path, token, data, { key, status = 201 } = {}) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify(data);
     const request = httpRequest(base + path, {
       method: 'POST',
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json',
-        'content-length': Buffer.byteLength(body) },
+        'content-length': Buffer.byteLength(body), ...(key && { 'idempotency-key': key }) },
       timeout: 3000,
     }, response => {
       // HTTP status starts after the transaction has committed. The body is never consumed.
       response.destroy();
-      response.statusCode === 201 ? resolve() : reject(new Error('Expected a committed message'));
+      response.statusCode === status ? resolve() : reject(new Error('Expected a committed command'));
     });
     request.on('timeout', () => request.destroy(new Error('Request timed out')));
     request.on('error', reject);
