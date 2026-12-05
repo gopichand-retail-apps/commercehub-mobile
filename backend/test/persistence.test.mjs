@@ -11,6 +11,7 @@ import { encodeCursor } from '../src/cursor.ts';
 import { digest, hashPassword } from '../src/identity.ts';
 import { checkCaseWork } from './work-checks.mjs';
 import { checkLargeRoster, checkLongThread } from './deep-review-checks.mjs';
+import { checkHandover } from './handover-checks.mjs';
 import {
   createProfile, dbUrl, freePort, hex, initializeDatabase, runPg, startPostgres, stopPostgres,
 } from '../tools/local-postgres.mjs';
@@ -65,7 +66,9 @@ async function stopApi(api) {
 }
 
 function startApi(profile, db) {
-  return spawn(process.execPath, ['src/main.ts'], {
+  // A fatal native crash leaves a diagnostic report instead of only an exit status such as 0xC0000409.
+  return spawn(process.execPath, ['--report-on-fatalerror', '--report-directory=' +
+    fileURLToPath(new URL('../../.runtime/' + profile.name + '/', import.meta.url)), 'src/main.ts'], {
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     env: { ...process.env, SF_DATABASE_URL: dbUrl(profile, 'api', db),
       SF_API_PORT: String(profile.apiPort), SF_CURSOR_SECRET: profile.cursor },
@@ -271,6 +274,11 @@ test('P0 uses real PostgreSQL and independent staff sessions, including restart 
         checkLargeRoster(reviewContext));
       await t.test('latest and earlier staff pages cover 152 messages while the SQL public projection stays scoped', () =>
         checkLongThread(reviewContext));
+
+      await checkHandover({
+        ...reviewContext, test: t.test.bind(t), site: origin,
+        apiQuery: callback => databaseQuery(profile, 'api', callback),
+      });
 
       await t.test('measures a 50-case synthetic inbox page on loopback', async diagnostic => {
         await databaseQuery(profile, 'owner', db => db.query(

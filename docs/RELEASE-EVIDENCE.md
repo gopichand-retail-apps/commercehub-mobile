@@ -1,5 +1,45 @@
 # SupportFlow verification
 
+## V8 handover, visibility and documentation
+
+December 4, 2026. Branch `supportflow/handover-visibility-walkthrough` from `66430c41c44475c217f8695726e0da68c5c4e0f9`. `origin/main` is `2ae04046bc8970aa8165cd00b45a8d45a9e50f27` and is an ancestor of that commit, so no merge was needed. Changes are uncommitted in the working tree. Windows 11, Node 24.15.0, TypeScript 6.0.3, PostgreSQL 18.7 on probed loopback ports, Flutter 3.50.1 and Dart 3.14.0. Synthetic staff and cases only. No cloud, provider, purchase or signing resource was used.
+
+**Gap list and order.** (1) Reproduce the baseline gates. (2) Pin the handover and visibility invariants with real PostgreSQL. (3) Fix reproduced defects. (4) Rewrite the README and expand the architecture guide from source. (5) Record what is not built. The repository's `AGENTS.md` is standard 2.6.2 and the shared copy is 2.6.3; the repository copy was not changed.
+
+| Finding | Reproduction and result |
+| --- | --- |
+| Baseline `npm.cmd test` is intermittent | First run failed: the restarted API process exited with Windows status `0xC0000409` before readiness, with no output. Two reruns passed 23 of 23. Sixty isolated start/stop cycles, four at a time, all passed, and no Windows fault record was written. The cause is **not found**. The persistence harness now starts the API with `--report-on-fatalerror` and a per-run report directory so a recurrence leaves evidence. Treat a single failure of this kind as unresolved, and rerun serially. |
+| Critical advisory in a transitive package | `npm audit --omit=dev` reported `cross-spawn` 7.0.6 (range 7.0.0–7.1.0, Windows command injection) under argon2's `cross-env`. `npm update cross-spawn` moved the lockfile to 7.1.2. Audit then reported 0 vulnerabilities. Only `backend/package-lock.json` changed. |
+| Garbled Arabic sign-out warning | `discardPending` in Arabic was nonsensical and missing its second sentence. It now matches the English meaning. The generated fallback was regenerated and `dart tool/generate_content.dart --check` passes. The wording needs review by a native reader. |
+
+**New invariant checks** in [`handover-checks.mjs`](../backend/test/handover-checks.mjs), run inside the real PostgreSQL suite. They passed on the existing code, so they protect behavior rather than fix it.
+
+| Invariant | Fault and independent oracle |
+| --- | --- |
+| A lost reply or concurrent duplicate creates one entry | Two concurrent identical public replies plus one reply whose response was dropped. The owner role counts 1 message, 1 `messageAdded` event and 1 receipt. |
+| Public reply and internal note | A supervisor's staff read shows both in order. The API role reads only the reply from `sf.case_public_thread`. |
+| Customer fields are an allowlist | The view's exact columns are asserted, `PUBLIC` has no `SELECT`, the visibility check constraint exists, and `case_messages` has no delivery, email, notification or portal column. External delivery is therefore **unverified and unbuilt**. |
+| Site loss | A staff account in the case's site reads an internal note, then is moved to another site. Thread, case, history and a new entry all return 404, none repeats the note, and the row count stays 1. |
+| New filter | A cursor is open on one filter. A supervisor reprioritizes a case already shown, and the agent opens a different filter that matches it. The open snapshot's stored positions are byte-identical, and the first filter returns each of four ids once. |
+
+| Gate | Command and outcome |
+| --- | --- |
+| Backend types and tests | From `backend` with the pinned Node and `SF_PG_BIN`: `npm.cmd run check` passed. `npm.cmd test` passed 27 of 27 twice after the final change. The first run measured 97.07% lines, 90.43% branches and 95.15% functions. |
+| Dependencies | `npm.cmd audit` reported 0 vulnerabilities after the lockfile update. |
+| Flutter | From `mobile`: `flutter analyze --no-pub` passed. `flutter test --coverage --no-pub --concurrency=1` passed (24 passed, 1 skipped). LCOV recorded 1,707 of 2,061 lines (82.82%), below the 90% target. |
+| Documentation | Local links and images in the README and architecture guide resolve. First-run commands `node tools/dev.mjs start`, `migrate` (reported version 5) and `api` were run, `/readyz` returned `{"status":"ok"}`, an unauthenticated `/v1/cases` returned 401, and the processes were stopped. Mermaid diagrams were **not parsed** by a tool. |
+
+**Not run in this revision:** no emulator capture or installed-app run, no APK or bundle build, so no artifact hash; no physical device, TalkBack, iOS or hosted check. The README reuses the November 26 to 28 emulator captures after comparing them with the current screens. The Flutter toolchain was a task-owned clone of the Flutter 3.50.1 tag.
+
+**Not implemented, with owner and the check that enables each**
+
+| Item | Owner | Required shape | Acceptance check |
+| --- | --- | --- | --- |
+| Managed sign-in with Google, Microsoft (`azure`), Apple and Facebook | SupportFlow with the operator who owns the Supabase project | One issuer per environment with public sign-up closed; an `(issuer, subject)` to staff mapping created only by an operator link step; API verification of signature, issuer, audience and expiry | An unprovisioned identity gets no account and no grant; a revoked member is denied on the next read and on replay. A local token fixture cannot prove a live provider; each provider's callback must be run on a real device. |
+| Neon PostgreSQL qualification | Operator | Direct (non-pooled) endpoint, verified TLS, separate owner and runtime roles. Pooled endpoints are unproven because `db.ts` sends `statement_timeout` and `lock_timeout` as startup parameters | Run `npm.cmd test` equivalent migration, restore and 20-open inbox checks against an owner-approved empty Neon database, with the pooled and direct endpoints compared |
+| CommerceHub order context | CommerceHub backend owner | A staff-scoped, read-only order lookup keyed by business, site and opaque order reference, returning limited fields, a version and an observation time; shopper sessions are not accepted | Stale, denied, unmapped and unavailable responses are contract-tested; a staff member without the site grant gets no existence leak. Until then the control stays unavailable. |
+| Public-reply delivery | Product owner | A channel that reads `sf.case_public_thread` only, with its own delivery record | A delivered reply is observed by the customer and its delivery state is stored. |
+
 ## V7 local Android rehearsal
 
 November 29, 2026. Branch `supportflow/thread-roster-inbox`, base `741d9d6b1825bb3232d4bb439cce0b80781bfeca`. Fetched `origin/main` at `2ae04046bc8970aa8165cd00b45a8d45a9e50f27`. Git confirmed ancestry and reported the merge current. The local source checkpoint uses a separate Git index and preserves the reviewed V6 modified and untracked files. The branch and its main index were left in place.
