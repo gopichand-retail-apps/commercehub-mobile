@@ -147,27 +147,37 @@ class CaseWorkRepository {
     }
   }
 
-  Future<ThreadPage> thread(Session session, String id, String? cursor) async =>
-      ThreadPage.fromJson(
-        await _api.request(
-          'GET',
-          '/v1/cases/$id/messages',
-          token: session.token,
-          query: {'after': ?cursor},
-        ),
-      );
+  Future<ThreadPage> thread(
+    Session session,
+    String id, {
+    String? after,
+    String? before,
+    bool latest = false,
+    bool verifyOnly = false,
+  }) async => ThreadPage.fromJson(
+    await _api.request(
+      'GET',
+      '/v1/cases/$id/messages',
+      token: session.token,
+      query: {
+        'after': ?after,
+        'before': ?before,
+        if (latest) 'latest': 'true',
+        if (verifyOnly) 'limit': '1',
+      },
+    ),
+  );
 
-  Future<List<StaffMember>> agents(Session session) async {
-    final data = await _api.request(
+  Future<StaffPage> agents(
+    Session session,
+    String search,
+    String? cursor,
+  ) async => StaffPage.fromJson(
+    await _api.request(
       'GET',
       '/v1/site/agents',
       token: session.token,
-    );
-    return List.unmodifiable(
-      field<List<Object?>>(
-        data,
-        'items',
-      ).map((row) => StaffMember.fromJson(jsonObject(row))),
-    );
-  }
+      query: {'q': search, 'cursor': ?cursor},
+    ),
+  );
 }

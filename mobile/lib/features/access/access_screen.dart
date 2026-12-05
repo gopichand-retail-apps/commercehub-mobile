@@ -1,6 +1,7 @@
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../shared/api.dart';
 import '../../shared/content.dart';
@@ -121,12 +122,14 @@ class _AccessScreenState extends ConsumerState<AccessScreen> {
                     context.copy(_busy ? CopyKey.loading : CopyKey.signIn),
                   ),
                 ),
-                const SizedBox(height: 16),
-                Text(
-                  context.copy(CopyKey.environment),
-                  style: textTheme.labelMedium,
-                  textAlign: TextAlign.center,
-                ),
+                if (kDebugMode) ...[
+                  const SizedBox(height: 16),
+                  Text(
+                    context.copy(CopyKey.environment),
+                    style: textTheme.labelMedium,
+                    textAlign: TextAlign.center,
+                  ),
+                ],
               ],
             ),
           ),

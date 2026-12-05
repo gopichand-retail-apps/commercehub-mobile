@@ -169,7 +169,7 @@ class _WorkspaceState extends ConsumerState<Workspace> {
       );
     }
     final id = _caseId;
-    final savedCase = ref.watch(savedWorkProvider).value?.caseId;
+    final savedCase = ref.watch(savedWorkProvider).asData?.value?.caseId;
     final inbox = InboxScreen(
       session: widget.session,
       onOpen: _opened,

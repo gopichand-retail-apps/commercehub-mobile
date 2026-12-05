@@ -59,7 +59,7 @@ class AccessRepository {
       );
     } on ApiFailure catch (error) {
       if (error.status != 401) rethrow;
-      await _forgetIfCurrent(token);
+      await forgetIfCurrent(token);
       return null;
     }
   }
@@ -79,9 +79,17 @@ class AccessRepository {
     return session;
   }
 
+  Future<void> alignDraftScope(Session session) => _updateVault(() async {
+    if (await _vault.read(_tokenKey) != session.token) return;
+    final previous = await _vault.read(_draftKeyPointer);
+    if (previous == session.draftKey) return;
+    await _clearDraft(previous);
+    await _vault.write(_draftKeyPointer, session.draftKey);
+  });
+
   Future<void> forget() => _updateVault(_clearVault);
 
-  Future<void> _forgetIfCurrent(String token) => _updateVault(() async {
+  Future<void> forgetIfCurrent(String token) => _updateVault(() async {
     // A response for a previous session must never clear a newer login or its draft.
     if (await _vault.read(_tokenKey) == token) await _clearVault();
   });
@@ -97,16 +105,18 @@ class AccessRepository {
 
   Future<void> _clearVault() async {
     await _vault.delete(_tokenKey);
-    final draftKey = await _vault.read(_draftKeyPointer);
-    if (draftKey != null && draftKey.startsWith('case-draft:')) {
-      await _vault.delete(draftKey);
-      await _vault.delete('$draftKey:work');
-    }
+    await _clearDraft(await _vault.read(_draftKeyPointer));
     await _vault.delete(_draftKeyPointer);
   }
 
+  Future<void> _clearDraft(String? key) async {
+    if (key == null || !key.startsWith('case-draft:')) return;
+    await _vault.delete(key);
+    await _vault.delete('$key:work');
+  }
+
   Future<bool> signOut(Session session) async {
-    await _forgetIfCurrent(session.token);
+    await forgetIfCurrent(session.token);
     try {
       await _api.request('DELETE', '/v1/session', token: session.token);
       return true;

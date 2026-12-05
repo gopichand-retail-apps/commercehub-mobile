@@ -7,12 +7,15 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from 'pg';
+import { accountLock } from '../src/identity.ts';
 import { createProfile, dbUrl, freePort, hex, initializeDatabase, startPostgres, stopPostgres } from './local-postgres.mjs';
 
 const bin = process.env.SF_PG_BIN;
 const serial = process.argv[2];
 const apk = process.argv[3];
-const previousApk = process.argv[4];
+const historyOnly = process.argv[4] === '--history-only';
+const threadDenialOnly = process.argv[4] === '--thread-denial-only';
+const previousApk = historyOnly || threadDenialOnly ? undefined : process.argv[4];
 const adb = join(process.env.ANDROID_HOME ?? '', 'platform-tools', 'adb.exe');
 const packageId = 'local.supportflow.supportflow.dev';
 const activity = packageId + '/local.supportflow.supportflow.MainActivity';
@@ -279,6 +282,94 @@ async function reopenCase() {
   console.log('Verified: supervisor reopened the resolved case with rationale.');
 }
 
+async function verifyCaseHistory() {
+  const historySubject = 'Synthetic long case history';
+  const jsonHeader = { 'content-type': 'application/json' };
+  const login = await fetch(base + '/v1/session', {
+    method: 'POST', headers: jsonHeader, body: JSON.stringify(supervisor), signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(login.status, 201);
+  const { token } = await login.json();
+  const headers = { ...jsonHeader, authorization: 'Bearer ' + token };
+  const created = await fetch(base + '/v1/cases', {
+    method: 'POST', headers: { ...headers, 'idempotency-key': randomUUID() }, signal: AbortSignal.timeout(5000),
+    body: JSON.stringify({ subject: historySubject, category: 'other', priority: 'normal' }),
+  });
+  assert.equal(created.status, 201);
+  const { id } = await created.json();
+  for (let revision = 1; revision < 55; revision++) {
+    const sent = await fetch(base + '/v1/cases/' + id + '/messages', {
+      method: 'POST', headers, signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({ visibility: 'internal', plainText: 'Synthetic history entry ' + revision,
+        clientMessageId: randomUUID(), expectedCaseRevision: revision }),
+    });
+    assert.equal(sent.status, 201);
+    assert.equal((await sent.json()).caseRevision, revision + 1);
+  }
+  await tap('Refresh inbox');
+  await tap(historySubject);
+  const load = await reach('Load earlier');
+  assert.equal(load.clickable, 'true');
+  tapNode(load);
+  await reach('Beginning of case history.');
+  await reach('Case opened');
+  console.log('Verified: Android exposed the Load earlier action and reached intake on the 55-event case.');
+}
+
+async function verifyThreadDenial(profile) {
+  async function post(path, body, expected, headers = {}) {
+    const reply = await fetch(base + path, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(reply.status, expected);
+    return reply.json();
+  }
+
+  const author = await post('/v1/session', first, 201);
+  const viewer = await post('/v1/session', second, 201);
+  const headers = { authorization: 'Bearer ' + author.token };
+  const subject = 'Synthetic denied thread case';
+  const original = 'Private diagnostic sample';
+  const { id } = await post('/v1/cases', { subject, category: 'other', priority: 'normal' }, 201,
+    { ...headers, 'idempotency-key': randomUUID() });
+  await post('/v1/cases/' + id + '/messages', {
+    visibility: 'internal', plainText: original, clientMessageId: randomUUID(), expectedCaseRevision: 1,
+  }, 201, headers);
+  await signIn(second);
+  await tap(subject);
+  await tap('Thread');
+  await visible(original);
+  const composer = 'Unsubmitted private draft';
+  await field(0, composer);
+  device('shell', 'input', 'keyevent', '4');
+  await visible(composer);
+
+  const client = new Client({ connectionString: dbUrl(profile, 'owner'), connectionTimeoutMillis: 2000 });
+  await client.connect();
+  try {
+    await client.query('BEGIN');
+    await accountLock(client, viewer.session.id);
+    const targetSite = randomUUID();
+    await client.query("INSERT INTO sf.sites VALUES ($1, $2, 'Synthetic East Desk')",
+      [viewer.session.businessId, targetSite]);
+    assert.equal((await client.query('UPDATE sf.accounts SET site_id = $1 WHERE id = $2',
+      [targetSite, viewer.session.id])).rowCount, 1);
+    await client.query('COMMIT');
+  } finally {
+    await client.end();
+  }
+  const deniedAt = performance.now();
+  await visible('This case is unavailable.');
+  const nodes = ui();
+  for (const label of [original, composer, 'Record entry']) {
+    assert.equal(findLabel(nodes, label), undefined);
+  }
+  assert.equal(nodes.some(node => node.class === 'android.widget.EditText'), false);
+  console.log('Verified: Android concealed the open thread and composer after the site changed (' +
+    (performance.now() - deniedAt).toFixed(0) + ' ms including accessibility snapshots).');
+}
+
 assert.equal(device('emu', 'avd', 'name').split(/[\r\n]+/)[0], 'SupportFlow_V3_QA',
   'Use the disposable SupportFlow AVD.');
 assert.ok(!device('reverse', '--list').includes('tcp:' + port), 'The verification port is mapped already.');
@@ -307,6 +398,24 @@ try {
   installed = true;
   device('shell', 'pm', 'clear', packageId);
   device('shell', 'am', 'start', '-n', activity);
+  if (historyOnly) {
+    await signIn(supervisor);
+    await verifyCaseHistory();
+  } else if (threadDenialOnly) {
+    await verifyThreadDenial(profile);
+  } else {
+    await verifyInstalledStaffWorkflow();
+  }
+} finally {
+  try {
+    if (installed) device('shell', 'am', 'force-stop', packageId);
+    if (mapped) device('reverse', '--remove', 'tcp:' + port);
+  } finally {
+    try { await stopApi(api); } finally { await stopPostgres(bin, profile); }
+  }
+}
+
+async function verifyInstalledStaffWorkflow() {
   await signIn(first);
   await visible('No cases yet');
   await screenshot('android-empty-inbox');
@@ -374,12 +483,7 @@ try {
   assert.ok(!ui().some(node => [node.text, node['content-desc']].includes(offlineSubject)));
   console.log('Verified: revoking the active agent while backgrounded cleared the case view on return.');
   await reopenCase();
-  console.log('Android P0 and P1 passed.');
-} finally {
-  try {
-    if (installed) device('shell', 'am', 'force-stop', packageId);
-    if (mapped) device('reverse', '--remove', 'tcp:' + port);
-  } finally {
-    try { await stopApi(api); } finally { await stopPostgres(bin, profile); }
-  }
+  await tap('Back');
+  await verifyCaseHistory();
+  console.log('Android P0, P1 and case history passed.');
 }

@@ -14,11 +14,17 @@ class AccessController extends AsyncNotifier<Session?> {
   bool _locked = false;
 
   @override
-  Future<Session?> build() => ref.watch(accessRepositoryProvider).restore();
+  Future<Session?> build() async {
+    final repository = ref.watch(accessRepositoryProvider);
+    final session = await repository.restore();
+    if (session != null) await repository.alignDraftScope(session);
+    return session;
+  }
 
   Future<void> signIn(String username, String password) async {
     if (_locked) return;
     _locked = true;
+    _generation++;
     final repository = ref.read(accessRepositoryProvider);
     try {
       final session = await repository.signIn(username, password);
@@ -29,7 +35,7 @@ class AccessController extends AsyncNotifier<Session?> {
   }
 
   Future<bool> signOut(Session session) async {
-    if (_locked) return true;
+    if (_locked || state.asData?.value?.token != session.token) return true;
     _locked = true;
     _generation++;
     final repository = ref.read(accessRepositoryProvider);
@@ -49,8 +55,16 @@ class AccessController extends AsyncNotifier<Session?> {
     final repository = ref.read(accessRepositoryProvider);
     try {
       final active = await repository.restore();
-      if (ref.mounted && _generation == ticket && active == null) {
-        state = AsyncData(active);
+      if (!ref.mounted || _generation != ticket) return;
+      if (active == null) {
+        state = const AsyncData(null);
+      } else if (active.token == session.token &&
+          !active.hasSameProfile(session)) {
+        if (active.scopeKey == session.scopeKey) {
+          state = AsyncData(active);
+        } else {
+          await _changeScope(repository, active, ticket);
+        }
       }
     } catch (error, stack) {
       if (!ref.mounted || _generation != ticket) return;
@@ -66,13 +80,45 @@ class AccessController extends AsyncNotifier<Session?> {
     }
   }
 
-  Future<void> accessLost() async {
-    _generation++;
+  Future<void> _changeScope(
+    AccessRepository repository,
+    Session active,
+    int ticket,
+  ) async {
+    _locked = true;
     state = const AsyncLoading();
-    final result = await AsyncValue.guard(() async {
-      await ref.read(accessRepositoryProvider).forget();
-      return null;
-    });
-    if (ref.mounted) state = result;
+    try {
+      final result = await AsyncValue.guard(() async {
+        await repository.alignDraftScope(active);
+        return active;
+      });
+      if (ref.mounted && _generation == ticket) state = result;
+    } finally {
+      _locked = false;
+    }
+  }
+
+  Future<void> accessLost([Session? expected]) async {
+    if (_locked ||
+        (expected != null && state.asData?.value?.token != expected.token)) {
+      return;
+    }
+    _locked = true;
+    final ticket = ++_generation;
+    final repository = ref.read(accessRepositoryProvider);
+    state = const AsyncLoading();
+    try {
+      final result = await AsyncValue.guard<Session?>(() async {
+        if (expected == null) {
+          await repository.forget();
+        } else {
+          await repository.forgetIfCurrent(expected.token);
+        }
+        return null;
+      });
+      if (ref.mounted && _generation == ticket) state = result;
+    } finally {
+      _locked = false;
+    }
   }
 }

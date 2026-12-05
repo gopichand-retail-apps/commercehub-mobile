@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:supportflow/features/access/access_repository.dart';
+import 'package:supportflow/features/cases/case_models.dart';
+import 'package:supportflow/features/cases/thread_entry_card.dart';
 import 'package:supportflow/main.dart';
 import 'package:supportflow/shared/api.dart';
 import 'package:supportflow/shared/content.dart';
@@ -57,6 +60,300 @@ Future<void> lifecycle(WidgetTester tester, AppLifecycleState state) =>
     );
 
 void main() {
+  testWidgets(
+    'an open thread retains content offline and conceals it on denial',
+    (tester) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final api = StubApi();
+      addTearDown(api.close);
+      await start(tester, api, MemoryVault());
+      await signIn(tester);
+      await tapText(tester, find.text('New case'));
+      await tester.enterText(
+        find.byKey(const Key('case-subject')),
+        'Concealment case',
+      );
+      await tapText(tester, find.widgetWithText(FilledButton, 'Create case'));
+      api.addMessage('internal', 'Synthetic private note');
+      await tapText(tester, find.text('Thread'));
+      await tapText(tester, find.text('Correct entry 1'));
+      final composer = find.byKey(const Key('case-thread-entry'));
+      await tester.enterText(composer, 'Unsaved correction');
+      api.blockThreadOnce = const ApiFailure('network');
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.text('Synthetic private note'), findsOneWidget);
+      expect(find.text('Unsaved correction'), findsOneWidget);
+      api.blockThreadOnce = const ApiFailure('database_unavailable', 503);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(composer, findsOneWidget);
+      api.addMessage('public', 'Synthetic recovery reply');
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.text('Synthetic recovery reply'), findsOneWidget);
+      expect(find.text('Unsaved correction'), findsOneWidget);
+
+      api.blockThreadOnce = const ApiFailure('case_unavailable', 404);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.text('Synthetic private note'), findsNothing);
+      expect(find.text('Unsaved correction'), findsNothing);
+      expect(find.text('Correct entry 1'), findsNothing);
+      expect(composer, findsNothing);
+    },
+  );
+
+  testWidgets(
+    'a late denial for a signed-out thread preserves the new account vault',
+    (tester) async {
+      final api = StubApi();
+      final vault = MemoryVault();
+      addTearDown(api.close);
+      await start(tester, api, vault);
+      await signIn(tester);
+      await tapText(tester, find.text('New case'));
+      await tester.enterText(
+        find.byKey(const Key('case-subject')),
+        'Old session case',
+      );
+      await tapText(tester, find.widgetWithText(FilledButton, 'Create case'));
+      api.addMessage('internal', 'Old account private note');
+      await tapText(tester, find.text('Thread'));
+      final response = Completer<void>();
+      api.waitForThread = response.future;
+      await tester.pump(const Duration(seconds: 5));
+      await tapText(tester, find.byTooltip('Back'));
+      await tapText(tester, find.byTooltip('Sign out'));
+      api
+        ..activeToken = 'new-widget-test-token'
+        ..identity = 'second-agent-id'
+        ..savedCase = null
+        ..waitForThread = null;
+      await signIn(tester);
+      const newDraft = 'case-draft:business-id:site-id:second-agent-id';
+      await vault.write(newDraft, 'Synthetic second-account draft');
+      response.completeError(const ApiFailure('session_required', 401));
+      await tester.pumpAndSettle();
+      expect(vault.values['local-session'], api.activeToken);
+      expect(vault.values['local-draft-key'], newDraft);
+      expect(vault.values[newDraft], 'Synthetic second-account draft');
+      expect(find.text('Old account private note'), findsNothing);
+      expect(find.text('New case'), findsOneWidget);
+    },
+  );
+
+  testWidgets('resume applies a role reduction without retiring the session', (
+    tester,
+  ) async {
+    final api = StubApi()..role = 'supervisor';
+    final vault = MemoryVault();
+    addTearDown(api.close);
+    await start(tester, api, vault);
+    await signIn(tester);
+    await tapText(tester, find.text('New case'));
+    await tester.enterText(
+      find.byKey(const Key('case-subject')),
+      'Supervisor role review',
+    );
+    await tapText(tester, find.widgetWithText(FilledButton, 'Create case'));
+    api.addMessage('internal', 'Synthetic peer note', senderId: 'peer');
+    await tapText(tester, find.text('Thread'));
+    expect(find.text('Correct entry 1'), findsOneWidget);
+    await lifecycle(tester, AppLifecycleState.hidden);
+    await tester.pump();
+    api.role = 'agent';
+    await lifecycle(tester, AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('Synthetic peer note'), findsOneWidget);
+    expect(find.text('Correct entry 1'), findsNothing);
+    expect(vault.values['local-session'], api.activeToken);
+  });
+
+  testWidgets(
+    'a valid site change updates the active workspace and secure draft scope',
+    (tester) async {
+      final api = StubApi();
+      final vault = MemoryVault();
+      addTearDown(api.close);
+      await start(tester, api, vault);
+      await signIn(tester);
+      const original = 'case-draft:business-id:site-id:agent-id';
+      const next = 'case-draft:business-id:east-site:agent-id';
+      await vault.write(original, 'Synthetic inaccessible intake draft');
+      await lifecycle(tester, AppLifecycleState.hidden);
+      api
+        ..siteId = 'east-site'
+        ..siteName = 'East Desk';
+      await lifecycle(tester, AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('East Desk'), findsOneWidget);
+      expect(vault.values['local-session'], api.activeToken);
+      expect(vault.values['local-draft-key'], next);
+      expect(vault.values[original], isNull);
+      await vault.write(
+        next,
+        jsonEncode(
+          const CaseDraft(subject: 'Current-site synthetic intake draft').saved,
+        ),
+      );
+      await tapText(tester, find.byTooltip('Sign out'));
+      expect(vault.values[next], isNull);
+    },
+  );
+
+  testWidgets(
+    'the assignment picker reaches staff 68 by name and commits the selection',
+    (tester) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final api = StubApi()..role = 'supervisor';
+      for (var number = 1; number <= 68; number++) {
+        api.staff.add({
+          'id': 'staff-$number',
+          'username': 'staff-${number.toString().padLeft(3, '0')}',
+        });
+      }
+      addTearDown(api.close);
+      await start(tester, api, MemoryVault());
+      await signIn(tester);
+      await tapText(tester, find.text('New case'));
+      await tester.enterText(
+        find.byKey(const Key('case-subject')),
+        'Large staff roster case',
+      );
+      await tapText(tester, find.widgetWithText(FilledButton, 'Create case'));
+      await tapText(tester, find.text('Case actions'));
+      await tapText(tester, find.widgetWithText(OutlinedButton, 'Assign case'));
+      await tapText(tester, find.text('Next staff page'));
+      final search = find.byKey(const Key('assignee-search'));
+      await tester.enterText(search, 'staff-068');
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pumpAndSettle();
+      expect(find.text('First staff page'), findsNothing);
+      await tapText(tester, find.widgetWithText(ListTile, 'staff-068'));
+      await tapText(tester, find.widgetWithText(FilledButton, 'Assign case'));
+      expect(api.savedCase?['assigneeId'], 'staff-68');
+      expect(find.text('staff-068'), findsOneWidget);
+      await tapText(tester, find.widgetWithText(OutlinedButton, 'Assign case'));
+      final dialog = find.byType(AlertDialog);
+      expect(
+        find.descendant(of: dialog, matching: find.text('staff-068')),
+        findsOneWidget,
+      );
+      expect(find.widgetWithText(ListTile, 'staff-068'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'the bounded transcript reaches its original and returns to the latest entry',
+    (tester) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final api = StubApi();
+      addTearDown(api.close);
+      await start(tester, api, MemoryVault());
+      await signIn(tester);
+      await tapText(tester, find.text('New case'));
+      await tester.enterText(
+        find.byKey(const Key('case-subject')),
+        'Long transcript case',
+      );
+      await tapText(tester, find.widgetWithText(FilledButton, 'Create case'));
+      for (var n = 1; n <= 150; n++) {
+        api.addMessage(n.isEven ? 'public' : 'internal', 'Synthetic entry $n');
+      }
+      api.addMessage('internal', 'Synthetic entry 151', corrects: 'message-1');
+      await tapText(tester, find.text('Thread'));
+      expect(find.text('Synthetic entry 151').hitTestable(), findsOneWidget);
+      expect(find.text('Corrects entry 1'), findsOneWidget);
+      final newest = find.text('Synthetic entry 151');
+      final anchor = tester.getTopLeft(newest).dy;
+      Iterable<int> sequences() => tester
+          .widgetList<ThreadEntryCard>(find.byType(ThreadEntryCard))
+          .map((card) => card.item.sequence);
+      final earlier = find.text('Load earlier entries');
+      final newer = find.text('Load newer entries');
+      await tapText(tester, earlier);
+      expect(tester.getTopLeft(newest).dy, closeTo(anchor, 1));
+      while (earlier.evaluate().isNotEmpty) {
+        await tapText(tester, earlier);
+        final visible = sequences().toList();
+        expect(visible.length, lessThanOrEqualTo(100));
+        expect(
+          visible,
+          List.generate(visible.length, (i) => visible.first + i),
+        );
+      }
+      expect(sequences().first, 1);
+      while (newer.evaluate().isNotEmpty) {
+        await tapText(tester, newer);
+        expect(sequences().length, lessThanOrEqualTo(100));
+      }
+      expect(sequences().last, 151);
+      api.addMessage('public', 'Synthetic entry 152');
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(sequences().last, 152);
+      expect(sequences().where((n) => n == 152), hasLength(1));
+    },
+  );
+
+  testWidgets('Load earlier retries its cursor and reads 55 events to intake', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(412, 915);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final api = StubApi()
+      ..role = 'supervisor'
+      ..savedCase = {
+        'id': 'case-id',
+        'subject': 'Synthetic long case history',
+        'source': 'manual',
+        'creatorId': 'agent-id',
+        'status': 'open',
+        'revision': 1,
+        'updatedAt': '2026-11-24T12:00:00Z',
+        'category': 'other',
+        'priority': 'normal',
+        'orderReference': null,
+      }
+      ..blockHistoryOnce = const ApiFailure('network');
+    addTearDown(api.close);
+    for (var revision = 2; revision <= 55; revision++) {
+      api.addMessage('internal', 'Synthetic internal event $revision');
+    }
+    await start(tester, api, MemoryVault());
+    await signIn(tester);
+    await tapText(tester, find.text('Synthetic long case history'));
+
+    final load = find.widgetWithText(OutlinedButton, 'Load earlier');
+    await tester.ensureVisible(load);
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel('Load earlier'), findsOneWidget);
+    expect(find.text('Case opened'), findsNothing);
+    expect(find.text('Internal note'), findsNWidgets(50));
+    await tapText(tester, load);
+    expect(api.historyRequests, ['6']);
+    expect(find.text('Internal note'), findsNWidgets(50));
+    await tapText(tester, load);
+    expect(api.historyRequests, ['6', '6']);
+    expect(find.text('Case opened'), findsOneWidget);
+    expect(find.text('Internal note'), findsNWidgets(54));
+    expect(find.bySemanticsLabel('Beginning of case history.'), findsOneWidget);
+    expect(load, findsNothing);
+
+    api.addMessage('internal', 'Appended after paging');
+    await tapText(tester, find.byTooltip('Refresh case'));
+    expect(find.text('Case opened'), findsOneWidget);
+    expect(find.text('Internal note'), findsNWidgets(55));
+  });
+
   testWidgets(
     'a public correction keeps its audience and link through reopening its saved draft',
     (tester) async {

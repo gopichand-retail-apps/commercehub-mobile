@@ -35,6 +35,19 @@ class CasesRepository {
         await _api.request('GET', '/v1/cases/$id', token: session.token),
       );
 
+  Future<CaseHistoryPage> earlier(
+    Session session,
+    String id,
+    String cursor,
+  ) async => CaseHistoryPage.fromJson(
+    await _api.request(
+      'GET',
+      '/v1/cases/$id/history',
+      token: session.token,
+      query: {'before': cursor},
+    ),
+  );
+
   Future<CaseDraft> loadDraft(Session session) async {
     final value = await _vault.read(session.draftKey);
     if (value == null) return const CaseDraft();

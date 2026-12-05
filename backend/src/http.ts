@@ -7,14 +7,16 @@ export function oneHeader(req: IncomingMessage, name: string) {
   return values?.[0];
 }
 
-export function validateRequest(req: IncomingMessage, port: number) {
+export function validateRequest(req: IncomingMessage, origin: URL) {
   const host = oneHeader(req, 'host');
-  if (host !== '127.0.0.1:' + port || oneHeader(req, 'origin') !== undefined ||
-      oneHeader(req, 'sec-fetch-site') !== undefined) throw new ApiError(403, 'local_client_required');
-  if (!req.url?.startsWith('/') || req.url.startsWith('//') || req.url.length > 2048) {
+  if (host !== origin.host || oneHeader(req, 'origin') !== undefined ||
+      oneHeader(req, 'sec-fetch-site') !== undefined) {
+    throw new ApiError(403, origin.protocol === 'http:' ? 'local_client_required' : 'native_client_required');
+  }
+  if (!req.url?.startsWith('/') || req.url.startsWith('//') || req.url.includes('\\') || req.url.length > 2048) {
     throw new ApiError(400, 'invalid_target');
   }
-  return new URL(req.url, 'http://127.0.0.1:' + port);
+  return new URL(req.url, origin);
 }
 
 export async function readBody(req: IncomingMessage) {

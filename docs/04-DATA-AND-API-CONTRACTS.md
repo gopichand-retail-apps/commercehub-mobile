@@ -10,4 +10,4 @@
 | Optional order reference | User-entered case field | Display as unverified text |
 | Session expiry and revocation | PostgreSQL session and current account state | Conceal when authorization fails and clear local token |
 
-Times are persisted as UTC instants. Formatting uses the active device locale and local time zone. Inbox snapshot ordering uses millisecond update time plus case ID. A new filter or an expired cursor starts a fresh page. [Migration and restore](03-ARCHITECTURE.md#3-data-and-consistency)
+Times are persisted as UTC instants. Formatting uses the active device locale and local time zone. Inbox snapshot membership and order stay fixed for 15 minutes from the first page. The cursor binds actor, business, site, filters and page size. A refresh starts a new snapshot. After deploying version 4, pre-upgrade cursors require a refresh. Case detail returns `nextEventCursor` when a staff member can load an earlier page from `GET /v1/cases/{id}/history?before=…`. History pages contain up to 50 events in ascending revision order. Each continuation checks current authorization. [Migration and restore](03-ARCHITECTURE.md#3-data-and-consistency)

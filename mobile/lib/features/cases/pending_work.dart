@@ -70,7 +70,7 @@ class _PendingWorkState extends ConsumerState<PendingWork> {
     } catch (error) {
       if (!mounted) return;
       if (error is ApiFailure && error.status == 401) {
-        await ref.read(accessProvider.notifier).accessLost();
+        await ref.read(accessProvider.notifier).accessLost(widget.session);
       } else {
         setState(() => _error = errorCopy(error));
       }

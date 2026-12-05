@@ -74,7 +74,7 @@ class _InboxScreenState extends ConsumerState<InboxScreen> {
       await ref.read(inboxProvider.notifier).more();
     } on ApiFailure catch (error) {
       if (error.status == 401 && mounted) {
-        await ref.read(accessProvider.notifier).accessLost();
+        await ref.read(accessProvider.notifier).accessLost(widget.session);
       }
       if (mounted) setState(() => _pageError = error.copyKey);
     } finally {
@@ -88,7 +88,7 @@ class _InboxScreenState extends ConsumerState<InboxScreen> {
     final controller = ref.read(inboxProvider.notifier);
     ref.listen(inboxProvider, (_, value) {
       if (value.asError?.error case ApiFailure(status: 401)) {
-        ref.read(accessProvider.notifier).accessLost();
+        ref.read(accessProvider.notifier).accessLost(widget.session);
       }
     });
     return Column(

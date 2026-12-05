@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { Client } from 'pg';
+import { encodeCursor } from '../src/cursor.ts';
 import { digest, hashPassword } from '../src/identity.ts';
 import { checkCaseWork } from './work-checks.mjs';
+import { checkLargeRoster, checkLongThread } from './deep-review-checks.mjs';
+import { checkHandover } from './handover-checks.mjs';
 import {
   createProfile, dbUrl, freePort, hex, initializeDatabase, runPg, startPostgres, stopPostgres,
 } from '../tools/local-postgres.mjs';
@@ -62,7 +66,9 @@ async function stopApi(api) {
 }
 
 function startApi(profile, db) {
-  return spawn(process.execPath, ['src/main.ts'], {
+  // A fatal native crash leaves a diagnostic report instead of only an exit status such as 0xC0000409.
+  return spawn(process.execPath, ['--report-on-fatalerror', '--report-directory=' +
+    fileURLToPath(new URL('../../.runtime/' + profile.name + '/', import.meta.url)), 'src/main.ts'], {
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     env: { ...process.env, SF_DATABASE_URL: dbUrl(profile, 'api', db),
       SF_API_PORT: String(profile.apiPort), SF_CURSOR_SECRET: profile.cursor },
@@ -258,6 +264,22 @@ test('P0 uses real PostgreSQL and independent staff sessions, including restart 
         )).rows),
       });
 
+      const lead = await session(base, supervisor);
+      const reviewContext = {
+        base, request, site: origin, agent: primary, lead,
+        ownerQuery: callback => databaseQuery(profile, 'owner', callback),
+        otherSiteUsername: otherSite.username,
+      };
+      await t.test('supervisor can find staff 68 and reconcile a lost assignment reply', () =>
+        checkLargeRoster(reviewContext));
+      await t.test('latest and earlier staff pages cover 152 messages while the SQL public projection stays scoped', () =>
+        checkLongThread(reviewContext));
+
+      await checkHandover({
+        ...reviewContext, test: t.test.bind(t), site: origin,
+        apiQuery: callback => databaseQuery(profile, 'api', callback),
+      });
+
       await t.test('measures a 50-case synthetic inbox page on loopback', async diagnostic => {
         await databaseQuery(profile, 'owner', db => db.query(
           'INSERT INTO sf.cases (id, business_id, site_id, creator_id, subject, category, priority) ' +
@@ -281,31 +303,168 @@ test('P0 uses real PostgreSQL and independent staff sessions, including restart 
           p50 + 'ms p95=' + p95 + 'ms.');
       });
 
-      await t.test('search, signed pagination, inserts between pages and revocation remain scoped', async () => {
+      await stopApi(api);
+      api = startApi(profile);
+      await waitReady(api, base);
+      await t.test('20 opens of a 10,000-case inbox retain one set of remaining positions', async diagnostic => {
+        const scope = [origin.businessId, origin.siteId, primary.session.id];
+        await databaseQuery(profile, 'owner', db => db.query(`
+          INSERT INTO sf.cases (id, business_id, site_id, creator_id, subject, category, priority, updated_at)
+          SELECT gen_random_uuid(), $1, $2, $3, 'Synthetic large inbox ' || n, 'other', 'normal',
+            statement_timestamp() - n * interval '1 second'
+          FROM generate_series(1, 10000) n`, scope));
+        const path = '/v1/cases?q=synthetic%20large%20inbox&limit=50';
         const token = primary.token;
-        for (const subject of ['Cracked shelf bracket', 'Cracked acrylic stand']) {
-          await request(base, 'POST', '/v1/cases', { token, key: randomUUID(), data: { ...input, subject }, expected: 201 });
+        const open = async (server = base) => (await request(server, 'GET', path, { token })).body;
+        const size = () => databaseQuery(profile, 'owner', async db => (await db.query(`
+          SELECT count(*)::integer AS rows, pg_total_relation_size('sf.inbox_snapshot_cases')::integer AS bytes
+          FROM sf.inbox_snapshot_cases`)).rows[0]);
+        const before = await size();
+        const samples = [];
+        const cursors = new Set();
+        for (let n = 0; n < 20; n++) {
+          const time = performance.now();
+          const page = await open();
+          samples.push(performance.now() - time);
+          assert.equal(page.items.length, 50);
+          assert.ok(page.nextCursor);
+          cursors.add(page.nextCursor);
         }
-        const path = '/v1/cases?q=cracked&priority=high&limit=1';
+        const after = await size();
+        samples.sort((a, b) => a - b);
+        diagnostic.diagnostic(`10,000 cases, 20 opens: rows +${after.rows - before.rows}, retained relation bytes ` +
+          `+${after.bytes - before.bytes}, p50=${samples[9].toFixed(1)} ms, p95=${samples[18].toFixed(1)} ms`);
+        assert.equal(after.rows - before.rows, 9950);
+        assert.equal(cursors.size, 1);
+
+        const first = [...cursors][0];
+        const nextPath = path + '&cursor=' + encodeURIComponent(first);
+        const continuedAt = performance.now();
+        const pageTwo = (await request(base, 'GET', nextPath, { token })).body;
+        diagnostic.diagnostic(`Page two returned ${pageTwo.items.length} rows in ${(performance.now() - continuedAt).toFixed(1)} ms`);
+        const moved = pageTwo.items[0].id;
+        await databaseQuery(profile, 'owner', db => db.query(`
+          UPDATE sf.cases c SET site_id = a.site_id, creator_id = a.id
+          FROM sf.accounts a WHERE c.id = $1 AND a.username = $2`, [moved, otherSite.username]));
+        const expected = await databaseQuery(profile, 'owner', async db => (await db.query(`
+          SELECT id FROM sf.cases WHERE id <> $1 AND business_id = $2 AND site_id = $3
+            AND subject LIKE 'Synthetic large inbox %' ORDER BY updated_at DESC, id DESC OFFSET 50`,
+        [moved, origin.businessId, origin.siteId])).rows.map(row => row.id));
+        const actual = [];
+        let cursor = first;
+        while (cursor) {
+          const page = (await request(base, 'GET', path + '&cursor=' + encodeURIComponent(cursor), { token })).body;
+          actual.push(...page.items.map(item => item.id));
+          assert.notEqual(page.nextCursor, cursor);
+          cursor = page.nextCursor;
+          assert.ok(actual.length <= 9950);
+        }
+        assert.equal(expected.length, 9949);
+        assert.deepEqual(actual, expected);
+
+        const peerPort = await freePort(0);
+        const peerBase = 'http://127.0.0.1:' + peerPort;
+        const peer = startApi({ ...profile, apiPort: peerPort });
+        try {
+          await waitReady(peer, peerBase);
+          const concurrent = await Promise.all(Array.from({ length: 6 }, (_, i) => open(i % 2 ? peerBase : base)));
+          assert.equal(new Set(concurrent.map(page => page.nextCursor)).size, 1);
+          assert.notEqual(concurrent[0].nextCursor, first);
+          assert.equal((await size()).rows - after.rows, 9949);
+          const snapshot = JSON.parse(Buffer.from(first.split('.')[0], 'base64url')).snapshot;
+          await databaseQuery(profile, 'owner', db => db.query(
+            "UPDATE sf.inbox_snapshots SET expires_at = now() - interval '1 second' WHERE id = $1", [snapshot],
+          ));
+          const [firstNode, secondNode] = await Promise.all([open(), open(peerBase)]);
+          assert.equal(firstNode.nextCursor, concurrent[0].nextCursor);
+          assert.equal(secondNode.nextCursor, firstNode.nextCursor);
+          assert.equal((await size()).rows - before.rows, 9949);
+          const expired = await request(peerBase, 'GET', nextPath, { token, expected: 400 });
+          assert.equal(expired.body.code, 'cursor_expired');
+        } finally {
+          await stopApi(peer);
+        }
+      });
+
+      await stopApi(api);
+      api = startApi(profile);
+      await waitReady(api, base);
+      await t.test('inbox retains the original order and membership across changes, restart and revocation', async () => {
+        const token = primary.token;
+        const seeded = [];
+        for (const suffix of ['shelf bracket', 'acrylic stand', 'desk panel', 'display carton']) {
+          const created = await request(base, 'POST', '/v1/cases', {
+            token, key: randomUUID(), data: { ...input, subject: 'Fixture ' + suffix }, expected: 201,
+          });
+          seeded.push(created.body.id);
+        }
+        const path = '/v1/cases?q=fixture&priority=high&status=open&assignment=unassigned&limit=1';
+        const lead = await session(base, supervisor);
+        const action = (id, data) => request(base, 'POST', '/v1/cases/' + id + '/actions', {
+          token: lead.token, key: randomUUID(), data: { expectedCaseRevision: 1, ...data },
+        });
+        const previouslyExcluded = (await request(base, 'POST', '/v1/cases', {
+          token, key: randomUUID(), data: { ...input, subject: 'Fixture container', priority: 'normal' }, expected: 201,
+        })).body;
+        const fullFirstPage = path.replace('limit=1', 'limit=50');
+        const originalPage = (await request(base, 'GET', fullFirstPage, { token })).body;
+        const originals = originalPage.items.map(item => item.id);
+        assert.deepEqual(new Set(originals), new Set(seeded));
         const firstPage = (await request(base, 'GET', path, { token })).body;
         const ids = [firstPage.items[0].id];
+        assert.equal(ids[0], originals[0]);
+        await action(originals[1], { action: 'assign', assigneeId: primary.session.id });
+        await action(originals[2], { action: 'setPriority', priority: 'urgent' });
+        await action(previouslyExcluded.id, { action: 'setPriority', priority: 'high' });
+        await request(base, 'POST', '/v1/cases/' + originals[3] + '/messages', {
+          token, expected: 201, data: { clientMessageId: randomUUID(), expectedCaseRevision: 1,
+            visibility: 'internal', plainText: 'A newer note on a case that still matches the filters' },
+        });
         const fresh = (await request(base, 'POST', '/v1/cases', { token, key: randomUUID(),
-          data: { ...input, subject: 'Cracked after snapshot' }, expected: 201 })).body;
+          data: { ...input, subject: 'Fixture after snapshot' }, expected: 201 })).body;
         const nextPath = cursor => path + '&cursor=' + encodeURIComponent(cursor);
         let cursor = firstPage.nextCursor;
         assert.ok(cursor);
         await request(base, 'GET', nextPath('x' + cursor), { token, expected: 400 });
         const secondLogin = await session(base, second);
         await request(base, 'GET', nextPath(cursor), { token: secondLogin.token, expected: 400 });
-        await request(base, 'GET', nextPath(cursor).replace('priority=high', 'priority=low'), { token, expected: 400 });
+        for (const [from, to] of [['priority=high', 'priority=low'], ['q=fixture', 'q=other'],
+          ['status=open', 'status=assigned'], ['assignment=unassigned', 'assignment=mine'], ['limit=1', 'limit=2']]) {
+          await request(base, 'GET', nextPath(cursor).replace(from, to), { token, expected: 400 });
+        }
+        const siteLogin = await session(base, otherSite);
+        await request(base, 'GET', nextPath(cursor), { token: siteLogin.token, expected: 400 });
+        const snapshot = JSON.parse(Buffer.from(cursor.split('.')[0], 'base64url')).snapshot;
+        await stopApi(api);
+        await stopPostgres(bin, profile);
+        await startPostgres(bin, profile);
+        api = startApi(profile);
+        await waitReady(api, base);
         while (cursor) {
           const next = (await request(base, 'GET', nextPath(cursor), { token })).body;
+          for (const item of next.items) {
+            if (item.id === originals[1]) assert.equal(item.status, 'assigned');
+            if (item.id === originals[2]) assert.equal(item.priority, 'urgent');
+            if (item.id === originals[3]) assert.equal(item.revision, 2);
+          }
           ids.push(...next.items.map(item => item.id));
           cursor = next.nextCursor;
-          assert.ok(ids.length <= 3);
+          assert.ok(ids.length <= originals.length);
         }
-        assert.equal(new Set(ids).size, 3);
+        assert.deepEqual(ids, originals);
         assert.ok(!ids.includes(fresh.id));
+        await databaseQuery(profile, 'owner', db => db.query(
+          "UPDATE sf.inbox_snapshots SET expires_at = now() - interval '1 second' WHERE id = $1", [snapshot],
+        ));
+        const expired = await request(base, 'GET', nextPath(firstPage.nextCursor), { token, expected: 400 });
+        assert.equal(expired.body.code, 'cursor_expired');
+        const refreshed = (await request(base, 'GET', fullFirstPage, { token })).body;
+        assert.deepEqual(new Set(refreshed.items.map(item => item.id)),
+          new Set([fresh.id, previouslyExcluded.id, originals[0], originals[3]]));
+        const purged = await databaseQuery(profile, 'owner', db => db.query(
+          'SELECT 1 FROM sf.inbox_snapshot_cases WHERE snapshot_id = $1', [snapshot],
+        ));
+        assert.equal(purged.rowCount, 0);
 
         await request(base, 'DELETE', '/v1/session', { token: secondLogin.token, expected: 204 });
         await request(base, 'GET', '/v1/session', { token: secondLogin.token, expected: 401 });
@@ -315,7 +474,10 @@ test('P0 uses real PostgreSQL and independent staff sessions, including restart 
         await request(base, 'GET', '/v1/session', { token: current.token, expected: 401 });
         await session(base, second, 401);
         const recovered = await session(base, updated);
+        const beforeRevocation = (await request(base, 'GET', path, { token: recovered.token })).body.nextCursor;
+        assert.ok(beforeRevocation);
         setup(profile, 'revoke', { owner, agent: { username: second.username } });
+        await request(base, 'GET', nextPath(beforeRevocation), { token: recovered.token, expected: 401 });
         await request(base, 'GET', '/v1/cases/' + receipt.id, { token: recovered.token, expected: 401 });
 
         await databaseQuery(profile, 'owner', async db => {
@@ -327,18 +489,42 @@ test('P0 uses real PostgreSQL and independent staff sessions, including restart 
           { token, key: firstOperation, data: input, expected: 401 });
       });
 
-      await t.test('restores an engine-consistent backup into a new empty database', async () => {
-        const backup = fileURLToPath(new URL('../../.runtime/' + name + '/verified.dump', import.meta.url));
+      await t.test('restores an encrypted engine-consistent backup into a new empty database', async diagnostic => {
+        const backup = fileURLToPath(new URL('../../.runtime/' + name + '/verified.dump.gcm', import.meta.url));
         const common = ['-h', '127.0.0.1', '-p', String(profile.pgPort), '-U', 'supportflow_owner'];
         const env = { ...process.env, PGPASSWORD: profile.owner };
-        runPg(bin, 'pg_dump', [...common, '-Fc', '-f', backup, name], { env });
+        const inventory = db => databaseQuery(profile, 'owner', async client => {
+          const rows = [];
+          for (const table of ['cases', 'case_events', 'case_messages', 'case_receipts', 'case_work_receipts']) {
+            const result = await client.query(`
+              SELECT count(*)::int AS count, md5(string_agg(row_data, '' ORDER BY row_data)) AS digest
+              FROM (SELECT to_jsonb(entry)::text AS row_data FROM sf.${table} entry) source`);
+            rows.push(result.rows[0]);
+          }
+          return rows;
+        }, db);
+        const expected = await inventory(name);
+        const started = performance.now();
+        const dump = runPg(bin, 'pg_dump', [...common, '-Fc', name], { env, encoding: 'buffer', maxBuffer: 64 << 20 });
+        const key = randomBytes(32);
+        const nonce = randomBytes(12);
+        const cipher = createCipheriv('aes-256-gcm', key, nonce);
+        const encrypted = Buffer.concat([cipher.update(dump), cipher.final()]);
+        await writeFile(backup, Buffer.concat([nonce, cipher.getAuthTag(), encrypted]), { flag: 'wx', mode: 0o600 });
+        const backupMs = performance.now() - started;
+        const restoreStarted = performance.now();
+        const archived = await readFile(backup);
+        const decipher = createDecipheriv('aes-256-gcm', key, archived.subarray(0, 12));
+        decipher.setAuthTag(archived.subarray(12, 28));
+        const restoredDump = Buffer.concat([decipher.update(archived.subarray(28)), decipher.final()]);
         const restored = 'supportflow_restore_' + randomUUID().slice(0, 8);
         await databaseQuery(profile, 'admin', async db => {
           await db.query('CREATE DATABASE ' + restored + ' OWNER supportflow_owner');
           await db.query('REVOKE ALL ON DATABASE ' + restored + ' FROM PUBLIC');
           await db.query('GRANT CONNECT ON DATABASE ' + restored + ' TO supportflow_api');
         }, 'postgres');
-        runPg(bin, 'pg_restore', [...common, '--exit-on-error', '-d', restored, backup], { env });
+        runPg(bin, 'pg_restore', [...common, '--exit-on-error', '-d', restored], { env, input: restoredDump });
+        assert.deepEqual(await inventory(restored), expected);
         await stopApi(api);
         api = startApi(profile, restored);
         await waitReady(api, base);
@@ -346,6 +532,8 @@ test('P0 uses real PostgreSQL and independent staff sessions, including restart 
         const result = (await request(base, 'GET', '/v1/cases/' + receipt.id, { token: login.token })).body;
         assert.deepEqual(result.item, receipt);
         assert.equal(result.events.length, 1);
+        diagnostic.diagnostic(`Encrypted ${archived.length} bytes in ${Math.round(backupMs)} ms. Restored and verified ` +
+          `${expected.map(row => row.count).join('/')} records in ${Math.round(performance.now() - restoreStarted)} ms.`);
       });
 
       await t.test('forwards an existing version 1 case, event and receipt without changing their IDs', async () => {
@@ -388,12 +576,27 @@ test('P0 uses real PostgreSQL and independent staff sessions, including restart 
             ' fingerprint, response) VALUES ($1,$2,$3,$4,$5,$6,$7)',
           [...scope, legacyMessage.clientMessageId, digest(JSON.stringify(['message', legacyMessage])), legacyReceipt]);
         }, upgrade);
-        assert.deepEqual(setup(profile, 'migrate', undefined, 0, { db: upgrade }), { version: 3 });
+        assert.deepEqual(setup(profile, 'migrate', undefined, 0, { target: '3', db: upgrade }), { version: 3 });
+        assert.deepEqual(setup(profile, 'migrate', undefined, 0, { target: '4', db: upgrade }), { version: 4 });
+        const snapshot = randomUUID();
+        await databaseQuery(profile, 'owner', async db => {
+          await db.query(`INSERT INTO sf.inbox_snapshots (id, business_id, site_id, actor_id, expires_at)
+            VALUES ($1, $2, $3, $4, now() + interval '15 minutes')`, [snapshot, legacy.businessId, legacy.siteId, agent.id]);
+          await db.query('INSERT INTO sf.inbox_snapshot_cases VALUES ($1, 2, $2)', [snapshot, id]);
+        }, upgrade);
+        const legacyCursor = encodeCursor(profile.cursor,
+          ['inbox-snapshot', legacy.businessId, legacy.siteId, agent.id, '', '', undefined, undefined, 1],
+          { snapshot, position: 1 });
+        assert.deepEqual(setup(profile, 'migrate', undefined, 0, { db: upgrade }), { version: 5 });
         await stopApi(api);
         api = startApi(profile, upgrade);
         await waitReady(api, base);
         const login = await session(base, first);
         const path = '/v1/cases/' + id;
+        const continued = await request(base, 'GET', '/v1/cases?limit=1&cursor=' + encodeURIComponent(legacyCursor),
+          { token: login.token });
+        assert.deepEqual(continued.body.items.map(item => item.id), [id]);
+        assert.equal(continued.body.nextCursor, null);
         const detail = await request(base, 'GET', path, { token: login.token });
         assert.equal(detail.body.item.id, id);
         assert.equal(detail.body.item.assigneeId, null);

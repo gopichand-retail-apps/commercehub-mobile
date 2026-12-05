@@ -75,24 +75,47 @@ CopyKey errorCopy(Object error) =>
     error is ApiFailure ? error.copyKey : CopyKey.failed;
 
 final apiProvider = Provider<ApiClient>((ref) {
-  const configured = String.fromEnvironment(
+  const origin = String.fromEnvironment('SUPPORTFLOW_API_ORIGIN');
+  const debugPort = String.fromEnvironment(
     'SUPPORTFLOW_API_PORT',
     defaultValue: '54721',
   );
-  final port = int.tryParse(configured);
-  final api = ApiClient(
-    kDebugMode && port != null && port >= 1024 && port <= 65535 ? port : null,
-  );
+  final api = kDebugMode && origin.isEmpty
+      ? ApiClient(int.tryParse(debugPort))
+      : ApiClient.https(origin);
   ref.onDispose(api.close);
   return api;
 });
 
 class ApiClient {
-  ApiClient(this.port)
+  ApiClient(int? port)
+    : this._(
+        port != null && port >= 1024 && port <= 65535
+            ? Uri.http('127.0.0.1:$port')
+            : null,
+      );
+
+  ApiClient.https(String origin) : this._(_httpsOrigin(origin));
+
+  ApiClient._(this._origin)
     : _http = HttpClient()
         ..connectionTimeout = const Duration(seconds: 3)
         ..findProxy = ((_) => 'DIRECT');
-  final int? port;
+
+  static Uri? _httpsOrigin(String input) {
+    // Keep this origin format in sync with the Android release build gate.
+    if (!RegExp(
+      r'^https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?(?::[1-9][0-9]{0,4})?$',
+    ).hasMatch(input)) {
+      return null;
+    }
+    final uri = Uri.tryParse(input);
+    return uri != null && uri.host.length <= 253 && uri.port <= 65535
+        ? uri
+        : null;
+  }
+
+  final Uri? _origin;
   final HttpClient _http;
 
   void close() => _http.close(force: true);
@@ -105,14 +128,14 @@ class ApiClient {
     JsonObject? body,
     Map<String, String>? query,
   }) async {
-    final targetPort = port;
-    if (targetPort == null) throw const ApiFailure('config');
+    final origin = _origin;
+    if (origin == null) throw const ApiFailure('config');
     HttpClientRequest? request;
     try {
       return await (() async {
         request = await _http.openUrl(
           method,
-          Uri.http('127.0.0.1:$targetPort', path, query),
+          origin.replace(path: path, queryParameters: query),
         );
         final outgoing = request!;
         outgoing.followRedirects = false;
@@ -150,12 +173,27 @@ class ApiClient {
       content.add(chunk);
     }
     if (response.statusCode == 204) return const {};
-    final body = jsonObject(jsonDecode(utf8.decode(content.takeBytes())));
-    if (response.statusCode >= 200 && response.statusCode < 300) return body;
-    throw ApiFailure(
-      field<String>(body, 'code'),
-      response.statusCode,
-      field<String>(body, 'correlationId'),
-    );
+    final status = response.statusCode;
+    final JsonObject body;
+    try {
+      body = jsonObject(jsonDecode(utf8.decode(content.takeBytes())));
+    } on FormatException {
+      throw _unstructuredResponse(status);
+    } on ApiFailure {
+      throw _unstructuredResponse(status);
+    }
+    if (status >= 200 && status < 300) return body;
+    final code = body['code'];
+    final correlation = body['correlationId'];
+    throw code is String && correlation is String
+        ? ApiFailure(code, status, correlation)
+        : _unstructuredResponse(status);
   }
+
+  ApiFailure _unstructuredResponse(int status) => switch (status) {
+    429 => ApiFailure('try_later', status),
+    >= 500 => ApiFailure('service_unavailable', status),
+    // Only a structured API denial can revoke a session or conceal a case.
+    _ => const ApiFailure('invalid_response'),
+  };
 }

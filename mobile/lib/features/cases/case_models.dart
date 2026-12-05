@@ -106,20 +106,42 @@ class CasePage {
 }
 
 class CaseDetail {
-  const CaseDetail(this.item, this.events);
+  const CaseDetail(this.item, this.history);
 
-  factory CaseDetail.fromJson(JsonObject data) {
-    final events = field<List<Object?>>(data, 'events');
-    if (events.isEmpty) throw const ApiFailure('invalid_response');
-    return CaseDetail(
-      CaseSummary.fromJson(jsonObject(data['item'])),
-      List.unmodifiable(
-        events.map((event) => CaseEvent.fromJson(jsonObject(event))),
-      ),
+  factory CaseDetail.fromJson(JsonObject data) => CaseDetail(
+    CaseSummary.fromJson(jsonObject(data['item'])),
+    CaseHistoryPage.fromJson(data),
+  );
+
+  final CaseSummary item;
+  final CaseHistoryPage history;
+}
+
+class CaseHistoryPage {
+  const CaseHistoryPage(this.events, this.cursor);
+
+  factory CaseHistoryPage.fromJson(JsonObject data) {
+    final events = field<List<Object?>>(data, 'events')
+        .map((event) => CaseEvent.fromJson(jsonObject(event)))
+        .toList(growable: false);
+    if (events.isEmpty || events.first.revision < 1) {
+      throw const ApiFailure('invalid_response');
+    }
+    for (var index = 1; index < events.length; index++) {
+      if (events[index].revision <= events[index - 1].revision) {
+        throw const ApiFailure('invalid_response');
+      }
+    }
+    return CaseHistoryPage(
+      List.unmodifiable(events),
+      data.containsKey('nextEventCursor')
+          ? nullableString(data, 'nextEventCursor')
+          : null,
     );
   }
-  final CaseSummary item;
+
   final List<CaseEvent> events;
+  final String? cursor;
 }
 
 enum EventKind {
@@ -134,13 +156,15 @@ enum EventKind {
 }
 
 class CaseEvent {
-  const CaseEvent(this.kind, this.recordedAt, this.details);
+  const CaseEvent(this.kind, this.revision, this.recordedAt, this.details);
   factory CaseEvent.fromJson(JsonObject data) => CaseEvent(
     enumField(data, 'kind', EventKind.values),
+    field<int>(data, 'revision'),
     timestamp(data, 'recordedAt'),
     data['details'] == null ? const {} : jsonObject(data['details']),
   );
   final EventKind kind;
+  final int revision;
   final DateTime recordedAt;
   final JsonObject details;
 

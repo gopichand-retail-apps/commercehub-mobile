@@ -1,12 +1,97 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:supportflow/features/cases/case_models.dart';
 import 'package:supportflow/features/cases/cases_repository.dart';
 import 'package:supportflow/shared/api.dart';
 
 void main() {
+  const origin = String.fromEnvironment('SUPPORTFLOW_API_ORIGIN');
+  final fixture = Platform.environment['SF_REHEARSAL_TLS_DIR'];
+  test(
+    'the normal provider uses HTTPS and validates the certificate chain',
+    () async {
+      final credentials = SecurityContext()
+        ..useCertificateChain('$fixture/server.pem')
+        ..usePrivateKey('$fixture/server.key');
+      final server = await HttpServer.bindSecure(
+        InternetAddress.loopbackIPv4,
+        0,
+        credentials,
+      );
+      addTearDown(() => server.close(force: true));
+      final observed = server.first.then((request) async {
+        expect(
+          request.headers.value(HttpHeaders.hostHeader),
+          Uri.parse(origin).authority,
+        );
+        expect(
+          request.headers.value(HttpHeaders.authorizationHeader),
+          'Bearer synthetic-token',
+        );
+        request.response.write('{"status":"ok"}');
+        await request.response.close();
+      });
+
+      Future<JsonObject> connect(SecurityContext roots) =>
+          HttpOverrides.runZoned(
+            () async {
+              final container = ProviderContainer();
+              try {
+                return await container
+                    .read(apiProvider)
+                    .request('GET', '/readyz', token: 'synthetic-token');
+              } finally {
+                container.dispose();
+              }
+            },
+            createHttpClient: (_) =>
+                _FixtureClient().client(roots, server.port),
+          );
+
+      // Only the trusted run may reach the HTTP listener.
+      await expectLater(connect(SecurityContext()), throwsA(isA<ApiFailure>()));
+      final result = await connect(
+        SecurityContext()..setTrustedCertificates('$fixture/ca.pem'),
+      );
+      await observed;
+      expect(result, {'status': 'ok'});
+    },
+    skip: origin.isEmpty || fixture == null,
+  );
+
+  test(
+    'HTTPS configuration rejects anything other than a bare HTTPS origin',
+    () async {
+      for (final origin in [
+        '',
+        'http://supportflow.example.test',
+        'https://localhost:54721',
+        'https://127.0.0.1:54721',
+        'https://supportflow.example.test:65536',
+        'https://staff@supportflow.example.test',
+        'https://supportflow.example.test/v1',
+        'https://supportflow.example.test?staff=true',
+        'https://supportflow.example.test#fragment',
+        'https://supportflow.example.test-',
+      ]) {
+        final api = ApiClient.https(origin);
+        try {
+          await expectLater(
+            api.request('GET', '/v1/session'),
+            throwsA(
+              isA<ApiFailure>().having((error) => error.code, 'code', 'config'),
+            ),
+          );
+        } finally {
+          api.close();
+        }
+      }
+    },
+  );
+
   test('HTTP uses the configured loopback origin, encodes filters, and sends explicit authorization', () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final api = ApiClient(server.port);
@@ -66,6 +151,14 @@ void main() {
           response.write('x' * 270000);
         case '/invalid':
           response.write('no JSON');
+        case '/over-quota':
+          response
+            ..statusCode = HttpStatus.tooManyRequests
+            ..write('Provider quota exhausted');
+        case '/gateway':
+          response
+            ..statusCode = HttpStatus.badGateway
+            ..write('Gateway unavailable');
         case '/unauthorized':
           response
             ..statusCode = HttpStatus.unauthorized
@@ -104,7 +197,15 @@ void main() {
             ),
       ),
     );
-    expect(requests, 4);
+    await expectLater(
+      api.request('GET', '/over-quota'),
+      throwsA(failure.having((error) => error.code, 'code', 'try_later')),
+    );
+    await expectLater(
+      api.request('GET', '/gateway'),
+      throwsA(failure.having((error) => error.uncertain, 'uncertain', true)),
+    );
+    expect(requests, 6);
   });
 
   test('models enforce known values and preserve explicit nulls', () {
@@ -153,4 +254,22 @@ void main() {
       {'q': 'carton', 'priority': 'high', 'cursor': 'next'},
     );
   });
+}
+
+class _FixtureClient extends HttpOverrides {
+  HttpClient client(
+    SecurityContext roots,
+    int port,
+  ) => super.createHttpClient(roots)
+    ..connectionFactory = (requested, _, _) async {
+      expect(requested.scheme, 'https');
+      final tcp = await Socket.startConnect(InternetAddress.loopbackIPv4, port);
+      return ConnectionTask.fromSocket(
+        tcp.socket.then(
+          (socket) =>
+              SecureSocket.secure(socket, host: requested.host, context: roots),
+        ),
+        tcp.cancel,
+      );
+    };
 }

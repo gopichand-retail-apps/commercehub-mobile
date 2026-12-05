@@ -96,6 +96,23 @@ class StaffMember {
   final String id, name;
 }
 
+class StaffPage {
+  const StaffPage(this.items, this.cursor);
+
+  factory StaffPage.fromJson(JsonObject data) => StaffPage(
+    List.unmodifiable(
+      field<List<Object?>>(
+        data,
+        'items',
+      ).map((row) => StaffMember.fromJson(jsonObject(row))),
+    ),
+    data['nextCursor'] == null ? null : field<String>(data, 'nextCursor'),
+  );
+
+  final List<StaffMember> items;
+  final String? cursor;
+}
+
 class ThreadEntry {
   const ThreadEntry({
     required this.id,
@@ -127,7 +144,13 @@ class ThreadEntry {
 }
 
 class ThreadPage {
-  const ThreadPage(this.items, this.cursor, this.hasMore, this.caseRevision);
+  const ThreadPage(
+    this.items,
+    this.cursor,
+    this.previousCursor,
+    this.hasMore,
+    this.caseRevision,
+  );
   factory ThreadPage.fromJson(JsonObject data) => ThreadPage(
     List.unmodifiable(
       field<List<Object?>>(
@@ -136,11 +159,15 @@ class ThreadPage {
       ).map((entry) => ThreadEntry.fromJson(jsonObject(entry))),
     ),
     field<String>(data, 'nextCursor'),
+    data['previousCursor'] == null
+        ? null
+        : field<String>(data, 'previousCursor'),
     field<bool>(data, 'hasMore'),
     field<int>(data, 'caseRevision'),
   );
   final List<ThreadEntry> items;
   final String cursor;
+  final String? previousCursor;
   final bool hasMore;
   final int caseRevision;
 }
