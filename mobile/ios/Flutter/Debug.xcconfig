@@ -1,1 +1,2 @@
 #include "Generated.xcconfig"
+SUPPORTFLOW_CALLBACK_SCHEME = local.supportflow.supportflow.dev.workforce

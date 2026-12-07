@@ -10,6 +10,7 @@ import 'package:supportflow/features/cases/case_models.dart';
 import 'package:supportflow/features/cases/thread_entry_card.dart';
 import 'package:supportflow/main.dart';
 import 'package:supportflow/shared/api.dart';
+import 'package:supportflow/shared/api_provider.dart';
 import 'package:supportflow/shared/content.dart';
 import 'package:supportflow/shared/content_fallback.dart';
 
@@ -103,6 +104,49 @@ void main() {
       expect(find.text('Unsaved correction'), findsNothing);
       expect(find.text('Correct entry 1'), findsNothing);
       expect(composer, findsNothing);
+    },
+  );
+
+  testWidgets(
+    'revoking the open thread grant removes the persisted private draft and composer',
+    (tester) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final api = StubApi();
+      final vault = MemoryVault();
+      addTearDown(api.close);
+      await start(tester, api, vault);
+      await signIn(tester);
+      await tapText(tester, find.text('New case'));
+      await tester.enterText(
+        find.byKey(const Key('case-subject')),
+        'Damaged lamp shade',
+      );
+      await tapText(tester, find.widgetWithText(FilledButton, 'Create case'));
+      const note = 'Hold the replacement at the service desk.';
+      const draft = 'Check the stockroom after the afternoon delivery.';
+      api.addMessage('internal', note);
+      await tapText(tester, find.text('Thread'));
+      final composer = find.byKey(const Key('case-thread-entry'));
+      await tester.enterText(composer, draft);
+      FocusScope.of(tester.element(composer)).unfocus();
+      await tapText(
+        tester,
+        find.widgetWithText(TextButton, 'Save draft').hitTestable(),
+      );
+      expect(
+        vault.values['case-draft:business-id:site-id:agent-id:work'],
+        contains(draft),
+      );
+      api.blockThreadOnce = const ApiFailure('session_required', 401);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.text('Sign in to your support desk'), findsOneWidget);
+      expect(find.text(note), findsNothing);
+      expect(find.text(draft), findsNothing);
+      expect(composer, findsNothing);
+      expect(vault.values, isEmpty);
     },
   );
 

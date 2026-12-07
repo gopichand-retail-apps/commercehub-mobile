@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../shared/api.dart';
 import 'access_repository.dart';
 import 'session.dart';
+import 'workforce_config.dart';
 
 final accessProvider = AsyncNotifierProvider<AccessController, Session?>(
   AccessController.new,
@@ -21,14 +22,22 @@ class AccessController extends AsyncNotifier<Session?> {
     return session;
   }
 
-  Future<void> signIn(String username, String password) async {
+  Future<void> signIn(String username, String password) =>
+      _signIn((repository) => repository.signIn(username, password));
+
+  Future<void> signInWorkforce(WorkforceProvider provider) =>
+      _signIn((repository) => repository.signInWorkforce(provider));
+
+  Future<void> _signIn(
+    Future<Session?> Function(AccessRepository) authenticate,
+  ) async {
     if (_locked) return;
     _locked = true;
     _generation++;
     final repository = ref.read(accessRepositoryProvider);
     try {
-      final session = await repository.signIn(username, password);
-      if (ref.mounted) state = AsyncData(session);
+      final session = await authenticate(repository);
+      if (ref.mounted && session != null) state = AsyncData(session);
     } finally {
       _locked = false;
     }

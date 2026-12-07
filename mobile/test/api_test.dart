@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:supportflow/features/cases/case_models.dart';
 import 'package:supportflow/features/cases/cases_repository.dart';
 import 'package:supportflow/shared/api.dart';
+import 'package:supportflow/shared/api_provider.dart';
 
 void main() {
   const origin = String.fromEnvironment('SUPPORTFLOW_API_ORIGIN');

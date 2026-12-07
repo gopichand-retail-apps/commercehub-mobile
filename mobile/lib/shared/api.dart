@@ -3,9 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
-
 import 'content.dart';
 
 typedef JsonObject = Map<String, Object?>;
@@ -46,6 +43,7 @@ class ApiFailure implements Exception {
 
   CopyKey get copyKey => switch (code) {
     'credentials_rejected' => CopyKey.credentialsRejected,
+    'workforce_rejected' => CopyKey.workforceRejected,
     'invalid_credentials_input' => CopyKey.invalidCredentials,
     'session_required' => CopyKey.sessionExpired,
     'agent_required' => CopyKey.agentRequired,
@@ -74,19 +72,6 @@ class ApiFailure implements Exception {
 CopyKey errorCopy(Object error) =>
     error is ApiFailure ? error.copyKey : CopyKey.failed;
 
-final apiProvider = Provider<ApiClient>((ref) {
-  const origin = String.fromEnvironment('SUPPORTFLOW_API_ORIGIN');
-  const debugPort = String.fromEnvironment(
-    'SUPPORTFLOW_API_PORT',
-    defaultValue: '54721',
-  );
-  final api = kDebugMode && origin.isEmpty
-      ? ApiClient(int.tryParse(debugPort))
-      : ApiClient.https(origin);
-  ref.onDispose(api.close);
-  return api;
-});
-
 class ApiClient {
   ApiClient(int? port)
     : this._(
@@ -95,14 +80,18 @@ class ApiClient {
             : null,
       );
 
-  ApiClient.https(String origin) : this._(_httpsOrigin(origin));
+  ApiClient.https(
+    String origin, {
+    Future<String> Function(String)? bearer,
+    String? issuerKey,
+  }) : this._(httpsOrigin(origin), bearer: bearer, issuerKey: issuerKey);
 
-  ApiClient._(this._origin)
+  ApiClient._(this._origin, {this.bearer, this.issuerKey})
     : _http = HttpClient()
         ..connectionTimeout = const Duration(seconds: 3)
         ..findProxy = ((_) => 'DIRECT');
 
-  static Uri? _httpsOrigin(String input) {
+  static Uri? httpsOrigin(String input) {
     // Keep this origin format in sync with the Android release build gate.
     if (!RegExp(
       r'^https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?(?::[1-9][0-9]{0,4})?$',
@@ -117,6 +106,8 @@ class ApiClient {
 
   final Uri? _origin;
   final HttpClient _http;
+  final Future<String> Function(String)? bearer;
+  final String? issuerKey;
 
   void close() => _http.close(force: true);
 
@@ -130,6 +121,10 @@ class ApiClient {
   }) async {
     final origin = _origin;
     if (origin == null) throw const ApiFailure('config');
+    final resolve = bearer;
+    final authorization = token == null || resolve == null
+        ? token
+        : await resolve(token);
     HttpClientRequest? request;
     try {
       return await (() async {
@@ -139,10 +134,11 @@ class ApiClient {
         );
         final outgoing = request!;
         outgoing.followRedirects = false;
-        if (token != null) {
+        if (issuerKey case final key?) outgoing.headers.set('apikey', key);
+        if (authorization != null) {
           outgoing.headers.set(
             HttpHeaders.authorizationHeader,
-            'Bearer $token',
+            'Bearer $authorization',
           );
         }
         if (operationId != null) {
@@ -185,6 +181,14 @@ class ApiClient {
     if (status >= 200 && status < 300) return body;
     final code = body['code'];
     final correlation = body['correlationId'];
+    if (issuerKey != null) {
+      final issuerCode = body['error_code'];
+      if (status == 429 || status >= 500) throw _unstructuredResponse(status);
+      throw ApiFailure(
+        issuerCode is String ? issuerCode : 'workforce_rejected',
+        status,
+      );
+    }
     throw code is String && correlation is String
         ? ApiFailure(code, status, correlation)
         : _unstructuredResponse(status);
