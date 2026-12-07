@@ -8,6 +8,7 @@ import '../access/access_controller.dart';
 import '../access/session.dart';
 import 'case_models.dart';
 import 'case_work_panel.dart';
+import 'cases_repository.dart';
 import 'inbox_controller.dart';
 import 'pending_work.dart';
 import 'thread_screen.dart';
@@ -25,16 +26,119 @@ class DetailScreen extends ConsumerStatefulWidget {
 class _DetailScreenState extends ConsumerState<DetailScreen> {
   bool _thread = false;
   int _threadKey = 0;
+  CaseHistoryPage? _loadedHistory;
+  ApiFailure? _caseDenial;
+  CopyKey? _historyError;
+  bool _loadingEarlier = false;
+
+  CaseHistoryPage _visibleHistory(CaseHistoryPage latest) {
+    final loaded = _loadedHistory;
+    if (loaded == null ||
+        loaded.events.first.revision >= latest.events.first.revision ||
+        loaded.events.last.revision + 1 < latest.events.first.revision) {
+      return latest;
+    }
+    return CaseHistoryPage([
+      ...loaded.events.takeWhile(
+        (event) => event.revision < latest.events.first.revision,
+      ),
+      ...latest.events,
+    ], loaded.cursor);
+  }
+
+  Future<void> _loadEarlier(CaseHistoryPage visible) async {
+    final cursor = visible.cursor;
+    if (cursor == null || _loadingEarlier) return;
+    final session = widget.session;
+    final caseId = widget.id;
+    setState(() {
+      _loadingEarlier = true;
+      _historyError = null;
+    });
+    try {
+      final earlier = await ref
+          .read(casesRepositoryProvider)
+          .earlier(session, caseId, cursor);
+      if (!_ownsRequest(session, caseId)) return;
+      if (earlier.events.last.revision + 1 != visible.events.first.revision ||
+          earlier.cursor == cursor) {
+        throw const ApiFailure('invalid_response');
+      }
+      setState(() {
+        _loadedHistory = CaseHistoryPage([
+          ...earlier.events,
+          ...visible.events,
+        ], earlier.cursor);
+      });
+    } on ApiFailure catch (error) {
+      if (!_ownsRequest(session, caseId)) return;
+      if (error.status == 401) {
+        await ref.read(accessProvider.notifier).accessLost(session);
+      } else if (error.status == 403 || error.status == 404) {
+        _denyCase(error);
+      } else {
+        setState(
+          () => _historyError = error.code == 'invalid_cursor'
+              ? CopyKey.historyRefresh
+              : error.copyKey,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _loadingEarlier = false);
+    }
+  }
+
+  bool _ownsRequest(Session session, String caseId) =>
+      mounted &&
+      widget.id == caseId &&
+      ref.read(accessProvider).asData?.value?.accessKey == session.accessKey;
+
+  void _denyCase(ApiFailure error) => setState(() {
+    _loadedHistory = null;
+    _caseDenial = error;
+  });
+
+  void _refresh() {
+    if (_historyError == CopyKey.historyRefresh) {
+      setState(() {
+        _historyError = null;
+        _loadedHistory = null;
+      });
+    }
+    ref.invalidate(caseDetailProvider(widget.id));
+  }
+
+  Future<void> _retryDeniedCase() async {
+    final session = widget.session;
+    final caseId = widget.id;
+    try {
+      final provider = caseDetailProvider(caseId);
+      ref.invalidate(provider);
+      await ref.read(provider.future);
+      if (_ownsRequest(session, caseId)) setState(() => _caseDenial = null);
+    } on ApiFailure catch (error) {
+      if (_ownsRequest(session, caseId)) _denyCase(error);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
+    final session = widget.session;
     final provider = caseDetailProvider(widget.id);
     final detail = ref.watch(provider);
     ref.listen(provider, (_, value) {
-      if (value.asError?.error case ApiFailure(status: 401)) {
-        ref.read(accessProvider.notifier).accessLost();
+      if (!_ownsRequest(session, widget.id)) return;
+      if (value.asError?.error case final ApiFailure error) {
+        if (error.status == 401) {
+          ref.read(accessProvider.notifier).accessLost(session);
+        } else if (error.status == 403 || error.status == 404) {
+          _denyCase(error);
+        }
       }
     });
+    if (_caseDenial case final denial?) {
+      return FailurePanel(error: denial, onRetry: _retryDeniedCase);
+    }
     return detail.when(
       loading: () => const BusyIndicator(),
       data: (value) => Column(
@@ -58,7 +162,7 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
                 ),
                 if (!_thread)
                   IconButton(
-                    onPressed: () => ref.invalidate(provider),
+                    onPressed: _loadingEarlier ? null : _refresh,
                     tooltip: context.copy(CopyKey.refreshCase),
                     icon: const Icon(Icons.refresh),
                   ),
@@ -70,9 +174,10 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
                 ? ThreadScreen(
                     widget.session,
                     value.item,
-                    key: ValueKey(_threadKey),
+                    onDenied: _denyCase,
+                    key: ValueKey((_threadKey, session.role)),
                   )
-                : _DetailBody(value, widget.session),
+                : _detailBody(value),
           ),
           PendingWork(
             widget.session,
@@ -81,20 +186,46 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
           ),
         ],
       ),
-      error: (error, _) =>
-          FailurePanel(error: error, onRetry: () => ref.invalidate(provider)),
+      error: (error, _) => FailurePanel(error: error, onRetry: _refresh),
+    );
+  }
+
+  Widget _detailBody(CaseDetail value) {
+    final history = _visibleHistory(value.history);
+    return _DetailBody(
+      value.item,
+      widget.session,
+      history: history,
+      historyAction: _loadingEarlier ? null : () => _loadEarlier(history),
+      historyError: _historyError,
+      historyStatus: _loadingEarlier
+          ? CopyKey.loading
+          : identical(history, value.history)
+          ? null
+          : history.cursor == null
+          ? CopyKey.historyBeginning
+          : CopyKey.earlierLoaded,
     );
   }
 }
 
 class _DetailBody extends StatelessWidget {
-  const _DetailBody(this.detail, this.session);
-  final CaseDetail detail;
+  const _DetailBody(
+    this.item,
+    this.session, {
+    required this.history,
+    this.historyAction,
+    this.historyError,
+    this.historyStatus,
+  });
+  final CaseSummary item;
   final Session session;
+  final CaseHistoryPage history;
+  final VoidCallback? historyAction;
+  final CopyKey? historyError, historyStatus;
 
   @override
   Widget build(BuildContext context) {
-    final item = detail.item;
     final type = Theme.of(context).textTheme;
     return CenteredPage(
       width: 660,
@@ -137,7 +268,17 @@ class _DetailBody extends StatelessWidget {
           const Divider(height: 32),
           Text(context.copy(CopyKey.history), style: type.titleLarge),
           const SizedBox(height: 12),
-          for (final event in detail.events) _HistoryEntry(event),
+          if (history.cursor != null)
+            OutlinedButton(
+              onPressed: historyAction,
+              child: Text(context.copy(CopyKey.loadEarlier)),
+            ),
+          if (historyStatus case final status?)
+            Semantics(liveRegion: true, child: Text(context.copy(status))),
+          if (historyError case final error?)
+            InlineNotice(context.copy(error), error: true),
+          for (final event in history.events)
+            _HistoryEntry(event, key: ValueKey(event.revision)),
         ],
       ),
     );
@@ -159,7 +300,7 @@ class _DetailBody extends StatelessWidget {
 }
 
 class _HistoryEntry extends StatelessWidget {
-  const _HistoryEntry(this.event);
+  const _HistoryEntry(this.event, {super.key});
   final CaseEvent event;
 
   @override

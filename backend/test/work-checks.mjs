@@ -3,18 +3,18 @@ import { randomUUID } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 
-function dropResponse(base, path, token, data) {
+export function dropResponse(base, path, token, data, { key, status = 201 } = {}) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify(data);
     const request = httpRequest(base + path, {
       method: 'POST',
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json',
-        'content-length': Buffer.byteLength(body) },
+        'content-length': Buffer.byteLength(body), ...(key && { 'idempotency-key': key }) },
       timeout: 3000,
     }, response => {
       // HTTP status starts after the transaction has committed. The body is never consumed.
       response.destroy();
-      response.statusCode === 201 ? resolve() : reject(new Error('Expected a committed message'));
+      response.statusCode === status ? resolve() : reject(new Error('Expected a committed command'));
     });
     request.on('timeout', () => request.destroy(new Error('Request timed out')));
     request.on('error', reject);
@@ -177,5 +177,53 @@ export async function checkCaseWork({ test, base, request, agent, peer, supervis
     assert.deepEqual(detail.body.events.at(-1).details, {
       messageId: publicFix.messageId, visibility: 'public', correctsMessageId: published.id,
     });
+  });
+
+  await test('staff history pages all 55 revisions back to intake with private correction links', async () => {
+    const created = await request(base, 'POST', '/v1/cases', { token: agent.token, key: randomUUID(), expected: 201,
+      data: { subject: 'Synthetic long case history', category: 'other', priority: 'normal' } });
+    const detailPath = '/v1/cases/' + created.body.id;
+    const send = (revision, visibility, extra = {}, expected = 201) => request(base, 'POST', detailPath + '/messages', {
+      token: agent.token, expected, data: { clientMessageId: randomUUID(), expectedCaseRevision: revision, visibility,
+        plainText: 'Synthetic message at revision ' + revision, ...extra },
+    });
+    const originalInternal = (await send(1, 'internal')).body;
+    const originalPublic = (await send(2, 'public')).body;
+    await send(3, 'public', { correctsMessageId: originalInternal.messageId }, 422);
+    const privateFix = (await send(3, 'internal', { correctsMessageId: originalInternal.messageId })).body;
+    const publicFix = (await send(4, 'public', { correctsMessageId: originalPublic.messageId })).body;
+    for (let revision = 5; revision < 55; revision++) await send(revision, 'internal');
+
+    const token = supervisor.token;
+    const latest = (await request(base, 'GET', detailPath, { token })).body;
+    assert.equal(latest.item.revision, 55);
+    assert.equal(latest.events.length, 50);
+    assert.ok(latest.nextEventCursor);
+    const next = detailPath + '/history?before=' + encodeURIComponent(latest.nextEventCursor);
+    await send(55, 'internal');
+    const earlier = (await request(base, 'GET', next, { token })).body;
+    assert.deepEqual((await request(base, 'GET', next, { token })).body, earlier);
+    const history = [...earlier.events, ...latest.events];
+    assert.deepEqual(history.map(event => event.revision), Array.from({ length: 55 }, (_, index) => index + 1));
+    assert.equal(earlier.events[0].kind, 'created');
+    assert.equal(earlier.nextEventCursor, null);
+    assert.deepEqual(history[3].details, {
+      messageId: privateFix.messageId, visibility: 'internal', correctsMessageId: originalInternal.messageId,
+    });
+    assert.deepEqual(history[4].details, {
+      messageId: publicFix.messageId, visibility: 'public', correctsMessageId: originalPublic.messageId,
+    });
+    const projection = await project(created.body.id);
+    assert.deepEqual(projection.map(row => [row.id, row.position, row.corrects_message_id]),
+      [[originalPublic.messageId, 1, null], [publicFix.messageId, 2, originalPublic.messageId]]);
+
+    await request(base, 'GET', next, { expected: 401 });
+    await request(base, 'GET', next, { token: peer.token, expected: 400 });
+    await request(base, 'GET', next, { token: outsider.token, expected: 404 });
+    await request(base, 'GET', next.replace(created.body.id, intake.body.id), { token, expected: 400 });
+    await request(base, 'GET', next + 'x', { token, expected: 400 });
+    await request(base, 'GET', next + '&before=second', { token, expected: 400 });
+    await request(base, 'DELETE', '/v1/session', { token, expected: 204 });
+    await request(base, 'GET', next, { token, expected: 401 });
   });
 }

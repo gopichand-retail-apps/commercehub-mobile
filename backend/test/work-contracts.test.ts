@@ -38,8 +38,10 @@ test('messages require scoped client IDs and bounded plain text', () => {
 });
 
 test('thread pagination accepts one bounded limit and a single continuation', () => {
-  assert.deepEqual(threadQuery(new URLSearchParams('limit=50&after=opaque')), { limit: 50, cursor: 'opaque' });
-  for (const query of ['limit=0', 'after=a&after=b', 'visibility=public', 'caseId=other']) {
+  assert.deepEqual(threadQuery(new URLSearchParams('limit=50&after=opaque')), { limit: 50, cursor: 'opaque', backwards: false });
+  assert.deepEqual(threadQuery(new URLSearchParams('latest=true')), { limit: 25, cursor: null, backwards: true });
+  assert.deepEqual(threadQuery(new URLSearchParams('before=signed')), { limit: 25, cursor: 'signed', backwards: true });
+  for (const query of ['limit=0', 'after=a&after=b', 'visibility=public', 'caseId=other', 'after=a&before=b', 'latest=false', 'latest=true&after=a']) {
     assert.throws(() => threadQuery(new URLSearchParams(query)), { code: 'invalid_query' });
   }
 });

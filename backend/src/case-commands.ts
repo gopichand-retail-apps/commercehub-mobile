@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { ApiError, uuid } from './contracts.ts';
+import { ApiError, boundedText, uuid } from './contracts.ts';
 import { accountLock, digest, requireAgent } from './identity.ts';
 import type { Principal } from './identity.ts';
 import { byScope, caseProjection, readCase } from './cases.ts';
 import type { Case } from './cases.ts';
+import { decodeCursor, encodeCursor } from './cursor.ts';
 import { actionInput, messageInput } from './work-contracts.ts';
 import type { CaseAction, CaseStatus } from './work-contracts.ts';
 
@@ -45,14 +46,34 @@ function requireSupervisor(actor: Principal) {
   if (actor.role !== 'supervisor') throw new ApiError(403, 'supervisor_required');
 }
 
-export async function siteAgents(client: PoolClient, actor: Principal) {
+type StaffRow = { id: string; username: string };
+const rosterPageSize = 50;
+
+export async function siteAgents(client: PoolClient, actor: Principal, query: URLSearchParams, key: string) {
   requireSupervisor(actor);
-  const result = await client.query<{ id: string; username: string }>(
-    'SELECT id, username FROM sf.accounts WHERE ' + byScope +
-      " AND enabled AND role IN ('agent', 'supervisor') ORDER BY username LIMIT 50",
-    [actor.businessId, actor.siteId],
+  const keys = [...query.keys()];
+  const search = boundedText(query.get('q') ?? '', 0, 40)?.toLowerCase();
+  if (search === undefined || new Set(keys).size !== keys.length ||
+      keys.some(name => name !== 'q' && name !== 'cursor')) {
+    throw new ApiError(400, 'invalid_query');
+  }
+  const binding = ['site-roster', actor.businessId, actor.siteId, actor.id, search];
+  const cursor = query.get('cursor');
+  const after = cursor === null ? null : decodeCursor<StaffRow>(key, binding, cursor);
+  const { rows } = await client.query<StaffRow>(`
+    SELECT id, username FROM sf.accounts WHERE ${byScope}
+      AND enabled AND role IN ('agent', 'supervisor')
+      AND strpos(username, $3) > 0
+      AND ($4::text IS NULL OR (username, id) > ($4, $5::uuid))
+    ORDER BY username, id LIMIT $6`,
+    [actor.businessId, actor.siteId, search, after?.username ?? null, after?.id ?? null, rosterPageSize + 1],
   );
-  return { items: result.rows };
+  const items = rows.slice(0, rosterPageSize);
+  const last = items.at(-1);
+  return {
+    items,
+    nextCursor: last && rows.length > rosterPageSize ? encodeCursor(key, binding, last) : null,
+  };
 }
 
 function transition(actor: Principal, item: Case, input: CaseAction) {

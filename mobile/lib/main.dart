@@ -54,6 +54,7 @@ class _AccessGateState extends ConsumerState<AccessGate> {
   late final Timer _permissionCheck;
   bool _concealed = false;
   int _lifecycleVersion = 0;
+  int _workspaceVersion = 0;
 
   @override
   void initState() {
@@ -94,17 +95,22 @@ class _AccessGateState extends ConsumerState<AccessGate> {
   @override
   Widget build(BuildContext context) {
     final access = ref.watch(accessProvider);
+    ref.listen(accessProvider, (previous, next) {
+      if (previous?.asData?.value?.scopeKey != next.asData?.value?.scopeKey) {
+        _workspaceVersion++;
+      }
+    });
     final page = access.when(
       skipLoadingOnRefresh: false,
       data: (session) => session == null
           ? const AccessScreen()
-          : Workspace(session, key: ValueKey(session.id)),
+          : Workspace(session, key: ValueKey(_workspaceVersion)),
       loading: () => const Scaffold(body: BusyIndicator()),
       error: (error, _) => Scaffold(
         appBar: AppBar(
           actions: [
             TextButton(
-              onPressed: ref.read(accessProvider.notifier).accessLost,
+              onPressed: () => ref.read(accessProvider.notifier).accessLost(),
               child: Text(context.copy(CopyKey.signOut)),
             ),
           ],

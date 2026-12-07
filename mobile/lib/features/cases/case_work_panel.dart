@@ -50,14 +50,16 @@ class _CaseWorkPanelState extends ConsumerState<CaseWorkPanel> {
     setState(() => _busy = true);
     try {
       final repository = ref.read(caseWorkRepositoryProvider);
-      final members = action == WorkAction.assign
-          ? await repository.agents(session)
-          : const <StaffMember>[];
-      if (!mounted) return;
       final extra = action == WorkAction.claim || action == WorkAction.start
           ? const <String, Object?>{}
-          : await workDialog(context, action, item, members);
-      if (!mounted || extra == null) return;
+          : await workDialog(context, action, item, session);
+      if (!mounted ||
+          extra == null ||
+          widget.item.id != item.id ||
+          ref.read(accessProvider).asData?.value?.accessKey !=
+              session.accessKey) {
+        return;
+      }
       await repository.submit(
         session,
         CaseOperation(item.id, CommandKind.action, {
@@ -70,7 +72,7 @@ class _CaseWorkPanelState extends ConsumerState<CaseWorkPanel> {
     } catch (error) {
       if (!mounted) return;
       if (error is ApiFailure && error.status == 401) {
-        await ref.read(accessProvider.notifier).accessLost();
+        await ref.read(accessProvider.notifier).accessLost(session);
       } else {
         _notice(errorCopy(error));
       }
@@ -115,6 +117,7 @@ class _CaseWorkPanelState extends ConsumerState<CaseWorkPanel> {
 }
 
 void refreshCase(WidgetRef ref, String id) {
+  if (ref.read(accessProvider).asData?.value?.canWorkCases != true) return;
   ref.invalidate(caseDetailProvider(id));
   ref.read(inboxProvider.notifier).reload();
 }

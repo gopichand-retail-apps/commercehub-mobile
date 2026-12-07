@@ -25,6 +25,7 @@ class InboxController extends AsyncNotifier<CasePage> {
 
   @override
   Future<CasePage> build() {
+    _generation++;
     final session = ref.watch(accessProvider).asData?.value;
     if (session == null) return Future.value(const CasePage([], null));
     return ref.watch(casesRepositoryProvider).list(session, filter);
@@ -38,21 +39,20 @@ class InboxController extends AsyncNotifier<CasePage> {
     final response = await AsyncValue.guard(
       () => ref.read(casesRepositoryProvider).list(session, filter),
     );
-    if (ref.mounted && ticket == _generation) state = response;
+    if (_owns(session, ticket)) state = response;
   }
 
   Future<void> more() async {
     final page = state.asData?.value;
     final cursor = page?.cursor;
     if (page == null || cursor == null) return;
+    final session = _session;
     final ticket = _generation;
     try {
       final next = await ref
           .read(casesRepositoryProvider)
-          .list(_session, filter, cursor);
-      if (ref.mounted &&
-          ticket == _generation &&
-          identical(state.asData?.value, page)) {
+          .list(session, filter, cursor);
+      if (_owns(session, ticket) && identical(state.asData?.value, page)) {
         state = AsyncData(
           CasePage(
             List.unmodifiable([...page.items, ...next.items]),
@@ -61,9 +61,14 @@ class InboxController extends AsyncNotifier<CasePage> {
         );
       }
     } on ApiFailure {
-      if (ref.mounted && ticket == _generation) rethrow;
+      if (_owns(session, ticket)) rethrow;
     }
   }
+
+  bool _owns(Session session, int ticket) =>
+      ref.mounted &&
+      ticket == _generation &&
+      ref.read(accessProvider).asData?.value?.accessKey == session.accessKey;
 
   Session get _session =>
       ref.read(accessProvider).asData?.value ??
