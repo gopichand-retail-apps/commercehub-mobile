@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { bootstrap, manageAgent } from './admin.ts';
+import { bootstrap, manageAgent, manageWorkforceIdentity } from './admin.ts';
+import { workforceIssuer } from './workforce.ts';
 import { ApiError } from './contracts.ts';
 import { database, transaction } from './db.ts';
 
@@ -10,7 +11,7 @@ const command = process.argv[2];
 async function migrate() {
   const migrations = [
     '001_initial.sql', '002_case_work.sql', '003_message_corrections.sql',
-    '004_inbox_snapshots.sql', '005_inbox_snapshot_reuse.sql',
+    '004_inbox_snapshots.sql', '005_inbox_snapshot_reuse.sql', '006_workforce_identity.sql',
   ];
   const requested = process.argv[3];
   const version = requested === undefined ? migrations.length : Number(requested);
@@ -55,8 +56,11 @@ try {
   else if (command === 'bootstrap') result = await bootstrap(pool, await input());
   else if (command === 'enroll' || command === 'revoke' || command === 'recover') {
     result = await manageAgent(pool, command, await input());
+  } else if (command === 'link-workforce' || command === 'unlink-workforce') {
+    result = await manageWorkforceIdentity(pool, workforceIssuer(process.env.SF_AUTH_ISSUER),
+      command === 'link-workforce', await input());
   } else {
-    throw new ApiError(400, 'choose_migrate_bootstrap_enroll_revoke_or_recover');
+    throw new ApiError(400, 'unknown_setup_command');
   }
   console.log(JSON.stringify(result));
 } catch (error) {

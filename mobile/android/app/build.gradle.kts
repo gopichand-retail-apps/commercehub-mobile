@@ -16,13 +16,23 @@ val signingVariables = listOf(
 val releaseSigning = signingVariables.associateWith { providers.environmentVariable(it).orNull }
 val releaseKeystore = releaseSigning["SUPPORTFLOW_KEYSTORE_FILE"]?.let(::file)
 
-val dartDefines = providers.gradleProperty("dart-defines").orElse("")
+val dartDefines = providers.gradleProperty("dart-defines").orElse("").map { encoded ->
+    encoded.split(',').filter(String::isNotEmpty).map {
+        String(Base64.getDecoder().decode(it), Charsets.UTF_8)
+    }
+}
+fun define(name: String) = dartDefines.get().filter { it.startsWith("$name=") }
+    .singleOrNull()?.substringAfter('=') ?: ""
+
+val callback = define("SUPPORTFLOW_AUTH_CALLBACK")
+val callbackScheme = callback.removeSuffix("://callback/oauth")
+val callbackSchemes = setOf("local.supportflow.supportflow.workforce", "local.supportflow.supportflow.staging.workforce",
+    "local.supportflow.supportflow.dev.workforce")
+val callbackConfigured = callbackScheme in callbackSchemes && callback == "$callbackScheme://callback/oauth"
+
 val verifyReleaseConfiguration = tasks.register("verifyReleaseConfiguration") {
     doLast {
-        val origins = dartDefines.get().split(',').filter(String::isNotEmpty).map {
-            String(Base64.getDecoder().decode(it), Charsets.UTF_8)
-        }.filter { it.startsWith("SUPPORTFLOW_API_ORIGIN=") }
-        val origin = origins.singleOrNull()?.substringAfter('=') ?: ""
+        val origin = define("SUPPORTFLOW_API_ORIGIN")
         // Keep this origin format in sync with ApiClient in the Flutter client.
         val originPattern = Regex(
             "https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+" +
@@ -34,6 +44,27 @@ val verifyReleaseConfiguration = tasks.register("verifyReleaseConfiguration") {
         val uri = URI(origin)
         require(uri.host != null && uri.host.length <= 253 && uri.port <= 65535) {
             "SUPPORTFLOW_API_ORIGIN has an invalid host or port."
+        }
+        when (define("SUPPORTFLOW_AUTH_MODE")) {
+            "workforce" -> {
+                require(callbackConfigured && callbackScheme != "local.supportflow.supportflow.dev.workforce") {
+                    "Supply the exact staging or production SupportFlow callback."
+                }
+                val issuer = define("SUPPORTFLOW_AUTH_ISSUER")
+                require(issuer.endsWith("/auth/v1") && originPattern.matches(issuer.removeSuffix("/auth/v1"))) {
+                    "Supply the DNS HTTPS Supabase issuer ending in /auth/v1."
+                }
+                require(Regex("sb_publishable_[A-Za-z0-9_-]+").matches(define("SUPPORTFLOW_AUTH_PUBLISHABLE_KEY"))) {
+                    "Supply a Supabase publishable key."
+                }
+                require(define("SUPPORTFLOW_AUTH_PROVIDERS").split(',').all { it in setOf("google", "azure", "apple", "facebook") }) {
+                    "Supply the enabled workforce provider IDs."
+                }
+            }
+            "local-rehearsal" -> require(uri.host == "api.supportflow.test") {
+                "Local rehearsal release builds are restricted to api.supportflow.test."
+            }
+            else -> error("Select the workforce release or local TLS rehearsal profile explicitly.")
         }
         require(releaseSigning.values.none { it.isNullOrBlank() } && releaseKeystore?.isFile == true) {
             "Configure the protected SupportFlow release keystore and all signing environment variables."
@@ -63,6 +94,8 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        manifestPlaceholders["supportFlowCallbackScheme"] = if (callbackConfigured) callbackScheme else "local.supportflow.supportflow.disabled"
+        manifestPlaceholders["supportFlowCallbackEnabled"] = (callbackConfigured && define("SUPPORTFLOW_AUTH_MODE") == "workforce").toString()
     }
 
     signingConfigs {

@@ -1,6 +1,6 @@
 # Mobile build and release
 
-[Local run steps](../README.md#run-locally-on-windows) · [Pinned build and verification results](RELEASE-EVIDENCE.md)
+[Local run steps](../README.md#run-it-on-windows-synthetic-data-loopback-only) · [Pinned build and verification results](RELEASE-EVIDENCE.md)
 
 Use `flutter build apk --debug --target-platform android-x64 --no-pub` for the local Android debug package. The preview uses an emulator-specific `adb reverse` mapping. The app is independently launchable after install. The local verification run starts the APK directly and leaves no Flutter development server dependency.
 
@@ -8,11 +8,11 @@ The owner confirmed `local.supportflow.supportflow` as the permanent Android app
 
 ## Android bundle
 
-From `mobile`, restore the locked dependencies and provide the four values from a protected signing environment: `SUPPORTFLOW_KEYSTORE_FILE`, `SUPPORTFLOW_KEYSTORE_PASSWORD`, `SUPPORTFLOW_KEY_ALIAS`, `SUPPORTFLOW_KEY_PASSWORD`. Review `SUPPORTFLOW_API_ORIGIN` against the approved API before building. Use the exact lowercase HTTPS origin with an optional explicit port. Keep the keystore outside the checkout. The release task rejects missing signing input, malformed origins, and duplicate origin definitions.
+From `mobile`, restore the locked dependencies and supply `SUPPORTFLOW_KEYSTORE_FILE`, `SUPPORTFLOW_KEYSTORE_PASSWORD`, `SUPPORTFLOW_KEY_ALIAS` and `SUPPORTFLOW_KEY_PASSWORD` through the protected signing environment. Keep the keystore outside the checkout. Put the reviewed public workforce settings in a local `workforce-public.json` file using the keys in the README and compare its issuer, callback and HTTPS API origin to the intended environment. The release task checks the signing input and configuration. The `local-rehearsal` build mode is reserved for the synthetic `api.supportflow.test` TLS fixture. [Workforce settings](../README.md#configure-workforce-sign-in)
 
 ```sh
 flutter pub get --enforce-lockfile
-flutter build appbundle --release --no-pub --target-platform android-arm64,android-x64 --dart-define=SUPPORTFLOW_API_ORIGIN=https://api.supportflow.example
+flutter build appbundle --release --no-pub --target-platform android-arm64,android-x64 --dart-define-from-file=workforce-public.json
 java -jar bundletool-all-1.18.3.jar validate --bundle=build/app/outputs/bundle/release/app-release.aab
 ```
 
@@ -33,11 +33,11 @@ Inspect the base manifest and bundle config with `bundletool dump`, verify the A
 | Staff notes and public replies | Add both audiences, review a transcript longer than 150 entries, and verify public projection and immediate concealment on authorization denial. |
 | Draft and reconnect | Save or retain a pending record, lose the response after commit, restart, and retry. Confirm one durable receipt and one event. |
 
-**Reviewer access** Provide dedicated synthetic supervisor and agent credentials through Play Console's restricted App access fields after hosted staging is approved. Include the assigned test site, the seeded long case, the staff-search fixture, and the steps above. Use staff-only distribution if the owner and account qualify. Confirm audience, contact information, content rating, screenshots, track eligibility and any account-specific closed testing requirements in Console before rollout. [Play testing](https://support.google.com/googleplay/android-developer/answer/14151465)
+**Reviewer access** Provide dedicated synthetic supervisor and agent accounts for an approved issuer and callback, with sign-in and browser instructions in Play Console's restricted App access fields after hosted staging is approved. Include the assigned test site, the seeded long case, the staff-search fixture and the steps above. Use staff-only distribution if the owner and account qualify. Confirm audience, contact information, content rating, screenshots, track eligibility and any account-specific closed testing requirements in Console before rollout. [Play testing](https://support.google.com/googleplay/android-developer/answer/14151465)
 
 ### Privacy notice and support copy for publication
 
-SupportFlow uses your staff username and password to authenticate you with the SupportFlow service. Your organization enrolls staff and determines the business, site and permissions linked to each account. The service stores case subjects, categories, priorities, optional order references, case and staff IDs, messages, revisions and submission receipts to operate the shared support desk and maintain an audit history. The app sends these records over HTTPS. Internal notes are accessible to authorized staff. Public case replies are stored as part of the case record. The mobile app stores session information and saved work in protected device storage. Signing out removes the active local session and its saved work when the sign-out completes. Contact your organization's SupportFlow administrator for access, account, retention or data requests. Please omit case details and passwords from support requests.
+SupportFlow uses Supabase Auth and your organization's configured sign-in provider to authenticate enrolled staff through the system browser. Your organization links your verified account to your staff record and determines the business, site and permissions linked to it. The SupportFlow service stores case subjects, categories, priorities, optional order references, case and staff IDs, messages, revisions and submission receipts to operate the shared support desk and maintain an audit history. The app sends case records to the SupportFlow service over HTTPS. Internal notes are accessible to authorized staff. Public case replies are stored as part of the case record. The mobile app stores session information and saved work in protected device storage. Signing out removes the active local session and its saved work when the sign-out completes. Contact your organization's SupportFlow administrator for access, account, retention or data requests. Please omit case details and passwords from support requests.
 
 Before publication the operator must supply the support contact, authorized privacy and support URLs, data controller and processor details, retention periods and any approved deletion process. The present app has staff enrollment by an administrator and no self-service creation. Recheck the account-deletion policy if onboarding changes. Prepare Data safety for off-device username and staff IDs, authentication, case text/messages and optional manually entered reference data, required for app functionality, account management or security as applicable. Confirm classifications, retention, sharing and processing exemptions against the deployed operator and providers. The local build uses Flutter, Riverpod, Material UI and secure storage with no advertising or analytics SDK in the app dependency lockfile. Validate these facts again against the store artifact and deployed service. [Data safety](https://support.google.com/googleplay/android-developer/answer/10787469) · [Account deletion](https://support.google.com/googleplay/android-developer/answer/13327111)
 

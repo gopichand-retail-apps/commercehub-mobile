@@ -4,7 +4,8 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, RequestListener } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
 import { ApiError, listInput, uuid } from './contracts.ts';
-import { accountLock, hashPassword, login, readPrincipal, revokeSession, sessionView, tokenHashFrom } from './identity.ts';
+import { hashPassword, login, readPrincipal, revokeSession, sessionView, tokenHashFrom } from './identity.ts';
+import { readWorkforcePrincipal, verifyWorkforceToken, workforceIssuer } from './workforce.ts';
 import { database, loopback, transaction } from './db.ts';
 import { createCase, listCases } from './cases.ts';
 import { caseDetail, earlierCaseHistory } from './case-history.ts';
@@ -24,6 +25,13 @@ const bind = process.env.SF_API_BIND ?? loopback;
 if (bind !== loopback && !(profile === 'tls' && bind === '0.0.0.0')) {
   throw new Error('Non-loopback SupportFlow listeners require the TLS profile.');
 }
+const authMode = process.env.SF_AUTH_MODE ?? (profile === 'local' ? 'local' : 'workforce');
+const verifyWorkforce = authMode === 'workforce' && profile === 'tls'
+  ? verifyWorkforceToken(workforceIssuer(process.env.SF_AUTH_ISSUER)) : null;
+if (!verifyWorkforce && (authMode !== 'local' || bind !== loopback ||
+    process.env.SF_AUTH_ISSUER !== undefined || (process.env.SF_DATABASE_PROFILE ?? 'local') !== 'local')) {
+  throw new Error('Password access is restricted to the synthetic loopback profile.');
+}
 const httpsOrigin = process.env.SF_API_ORIGIN ?? '';
 const originPattern = /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?(?::[1-9][0-9]{0,4})?$/;
 if (profile === 'tls' && !originPattern.test(httpsOrigin)) throw new Error('Configure the SupportFlow HTTPS origin.');
@@ -37,13 +45,14 @@ const tls = profile === 'tls' ? {
   cert: tlsFile('SF_TLS_CERT_FILE'), key: tlsFile('SF_TLS_KEY_FILE'), minVersion: 'TLSv1.2' as const,
 } : undefined;
 const pool = database('api');
-const dummyHash = await hashPassword(randomBytes(32).toString('hex'));
+const dummyHash = verifyWorkforce ? null : await hashPassword(randomBytes(32).toString('hex'));
 const admit = admission(60_000, 240);
 const admitLogin = admission(60_000, 24);
 let active = 0;
 let activeLogins = 0;
 
 async function loginRequest(req: IncomingMessage) {
+  if (!dummyHash) throw new ApiError(404, 'route_unavailable');
   admitLogin();
   if (activeLogins >= 2) throw new ApiError(429, 'try_later');
   activeLogins++;
@@ -61,10 +70,14 @@ async function route(req: IncomingMessage) {
   admit();
   if (method === 'GET' && (path === '/healthz' || path === '/readyz')) {
     if (path === '/readyz') await pool.query('SELECT reuse_key, membership_digest FROM sf.inbox_snapshots LIMIT 0');
+    if (path === '/readyz' && verifyWorkforce) await pool.query('SELECT subject FROM sf.workforce_identities LIMIT 0');
     return { status: 200, body: { status: 'ok' } };
   }
   if (method === 'POST' && path === '/v1/session') return loginRequest(req);
-  const tokenHash = tokenHashFrom(oneHeader(req, 'authorization'));
+  const header = oneHeader(req, 'authorization');
+  const workforce = verifyWorkforce ? await verifyWorkforce(header) : null;
+  const tokenHash = workforce ? null : tokenHashFrom(header);
+  const signingOut = method === 'DELETE' && path === '/v1/session';
   const creating = method === 'POST' && path === '/v1/cases';
   const match = /^\/v1\/cases\/([^/]+)(?:\/(actions|messages|history))?$/.exec(path);
   const caseId = match?.[1] && uuid.test(match[1]) ? match[1] : null;
@@ -72,17 +85,12 @@ async function route(req: IncomingMessage) {
   const work = method === 'POST' && caseId !== null && (resource === 'actions' || resource === 'messages');
   const input = creating || work ? await readBody(req) : undefined;
   return transaction(pool, async client => {
-    // Logout takes an exclusive account lock before verifying the session. Other operations use a shared lock.
-    if (method === 'DELETE' && path === '/v1/session') {
-      const session = (await client.query<{ account_id: string }>(
-        'SELECT account_id FROM sf.sessions WHERE token_hash = $1', [tokenHash],
-      )).rows[0];
-      if (session) await accountLock(client, session.account_id);
-    }
-    const principal = await readPrincipal(client, tokenHash);
+    const principal = workforce
+      ? await readWorkforcePrincipal(client, workforce, signingOut)
+      : await readPrincipal(client, tokenHash!, signingOut);
     if (method === 'GET' && path === '/v1/session') return { status: 200, body: sessionView(principal) };
-    if (method === 'DELETE' && path === '/v1/session') {
-      await revokeSession(client, principal);
+    if (signingOut) {
+      if (tokenHash) await revokeSession(client, tokenHash);
       return { status: 204, body: null };
     }
     if (creating) {

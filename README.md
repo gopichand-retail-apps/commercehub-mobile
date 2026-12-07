@@ -14,11 +14,9 @@ A customer calls about a cracked display carton. Two agents on different shifts 
 2. **What can the customer see?** Each thread entry is an internal note (staff only) or a public reply. The audience is chosen explicitly and cannot be changed afterwards.
 3. **What happens at handover?** An agent signing out is warned if an unsent draft or an uncertain submission is stored on the phone. A supervisor reassigns the case, and the incoming agent reads the same history, back to intake.
 
-### What "public reply" does and does not do
+### Who can see a thread entry
 
-Recording a public reply **stores a customer-visible entry on the case**. SupportFlow then exposes exactly those entries, without sender, internal notes or staff metadata, in one read-only database view (`sf.case_public_thread`) that a future customer channel could read.
-
-It does **not** send an email or SMS, push a notification, or publish to any customer portal. No customer-facing service reads that view today, and the app says so in its confirmation dialog: *"The reply will be recorded in the case. SupportFlow sends no customer notification."* The stored record carries no delivery state, so delivery is **unverified by design**: telling the customer still happens outside SupportFlow.
+Authorized agents and supervisors for the case's business and site can read its full thread. The separate read-only view `sf.case_public_thread` contains public replies and public corrections. Internal notes, internal corrections and staff authorship stay in the staff thread. Recording a reply commits it to the case. Contacting the customer by email, SMS or portal is a separate workflow outside SupportFlow.
 
 ## Your first task: take over a case
 
@@ -43,9 +41,10 @@ A second agent signing in at the same site sees the identical case, thread and h
 
 | Part | Operator | Holds | How the app reaches it |
 | --- | --- | --- | --- |
-| **Mobile app** (`mobile/`, Flutter 3.50) | Each agent, on their own phone | Only the sign-in token, one case draft and one unsent entry or action, in the platform secure store | n/a |
-| **Support API** (`backend/`, Node 24) | The organization's IT operator | Nothing durable; checks identity and permissions on every request | HTTPS in release builds; loopback HTTP in debug builds |
-| **PostgreSQL 18** | The same operator | Cases, thread entries, corrections, history, receipts, staff accounts and sessions | Only from the API, never from phones |
+| **Mobile app** (`mobile/`, Flutter 3.50) | Each agent, on their own phone | Sign-in credentials, one case draft and one unsent entry or action in platform secure storage | On device |
+| **Support API** (`backend/`, Node 24) | The organization's IT operator | Verifies identity and checks current permissions for every request | HTTPS in workforce builds, loopback HTTP in synthetic IT |
+| **SupportFlow PostgreSQL** | The same operator | Cases, entries, corrections, history, receipts, staff accounts, grants and workforce links | API and operator CLI |
+| **Supabase Auth** | The workforce identity operator | Pre-enrolled identities and issuer sessions | System browser and Auth HTTPS endpoints in configured workforce builds |
 
 The owner account is for the operator only. It enrolls, revokes and recovers staff from a local command line and cannot work cases. All three parts are required; there is no hosted service in this repository.
 
@@ -62,7 +61,7 @@ Set-Location backend
 npm.cmd ci
 if (!(Test-Path ../.runtime/supportflow_local/profile.json)) { node tools/dev.mjs init }
 node tools/dev.mjs start          # PostgreSQL on loopback
-node tools/dev.mjs migrate        # prints {"version":5}
+node tools/dev.mjs migrate        # prints {"version":6}
 # Enroll the synthetic owner, agents and a supervisor: see docs/REAL-DATA-ONBOARDING.md
 node tools/dev.mjs api            # leave running
 ```
@@ -83,6 +82,46 @@ Stop the API with Ctrl+C, run `node tools/dev.mjs stop`, then `adb -s emulator-5
 
 On a Mac, run the same loopback backend and `flutter run -d <simulator-id>`; iOS has not been built here ([device status](docs/DEVICE-COMPATIBILITY.md)).
 
+## Configure workforce sign-in
+
+Use a dedicated issuer per environment. In Supabase Auth, disable user sign-ups, anonymous access, manual identity linking and unused providers. Use asymmetric JWT signing keys and access tokens with a five-minute lifetime. Apply the [issuer enrollment guard](backend/issuer/closed-workforce.sql) to the issuer database before enabling social callbacks. The guard checks the issuer user UUID, provider and immutable provider subject before Supabase may add or update a social identity. The mobile client checks the public issuer settings before launching a browser. [Supabase Auth settings](https://supabase.com/docs/guides/auth/general-configuration) · [JWT signing keys](https://supabase.com/docs/guides/auth/signing-keys)
+
+| Browser provider | Flutter provider ID | Register at the provider |
+| --- | --- | --- |
+| Google | `google` | Web OAuth client and the issuer callback URL. [Google setup](https://supabase.com/docs/guides/auth/social-sign-in/auth-google) |
+| Microsoft Entra ID | `azure` | Web application callback in the approved tenant. The app requests the `email` scope required by the adapter. [Microsoft setup](https://supabase.com/docs/guides/auth/social-sign-in/auth-azure) |
+| Apple | `apple` | Services ID and web return URL. The issuer operator owns the signing key and six-month secret rotation. [Apple setup](https://supabase.com/docs/guides/auth/social-sign-in/auth-apple) |
+| Facebook | `facebook` | Valid OAuth Redirect URI and approved email permission for the intended testers or audience. [Facebook setup](https://supabase.com/docs/guides/auth/social-sign-in/auth-facebook) |
+
+Every provider uses `https://<issuer-host>/auth/v1/callback`. The Supabase redirect allowlist for the environment contains exactly the corresponding app callback below. The browser returns an authorization code and Flutter exchanges it with the PKCE verifier. Google, Microsoft, Apple and Facebook credentials stay in Supabase, and SupportFlow holds the app session in the device vault. [Redirect allowlists](https://supabase.com/docs/guides/auth/redirect-urls) · [PKCE exchange](https://supabase.com/docs/guides/auth/sessions/pkce-flow)
+
+| Environment | `SUPPORTFLOW_AUTH_CALLBACK` |
+| --- | --- |
+| Development fixture | `local.supportflow.supportflow.dev.workforce://callback/oauth` |
+| Staging | `local.supportflow.supportflow.staging.workforce://callback/oauth` |
+| Production | `local.supportflow.supportflow.workforce://callback/oauth` |
+
+The Android manifest uses the callback selected for the build. For iOS, match `SUPPORTFLOW_CALLBACK_SCHEME` in the selected Xcode configuration to the scheme in the table. The repository supplies development and production defaults. iOS callback delivery requires separate device verification.
+
+Supply these public Dart defines for the workforce build. Set `SUPPORTFLOW_AUTH_PROVIDERS` to the comma-separated IDs enabled and qualified in the selected issuer. This example enables Google and Microsoft in staging.
+
+```text
+SUPPORTFLOW_AUTH_MODE=workforce
+SUPPORTFLOW_API_ORIGIN=https://staging-api.example.com
+SUPPORTFLOW_AUTH_ISSUER=https://<issuer-host>/auth/v1
+SUPPORTFLOW_AUTH_PUBLISHABLE_KEY=sb_publishable_<project-key>
+SUPPORTFLOW_AUTH_CALLBACK=local.supportflow.supportflow.staging.workforce://callback/oauth
+SUPPORTFLOW_AUTH_PROVIDERS=google,azure
+```
+
+### Link an existing staff account
+
+1. The identity operator creates the Auth user with a verified email through the Supabase admin interface. Obtain the provider's immutable subject for the exact registration and the Supabase user's UUID through an approved administrative process. Insert the UUID, provider ID and provider subject into `supportflow_workforce.approved_identities`. A pre-enrolled person's OAuth callback still needs to satisfy the provider's verified-email and tenant requirements. Linking approval uses the immutable provider subject, even when the issuer proposes an email match.
+2. With the protected `supportflow_owner` DSN, run `node src/setup.ts migrate` under `backend`. Set `SF_AUTH_ISSUER` to the exact issuer for that environment. Use the staff UUID returned by provisioning or verified against the roster. Pipe `{ "owner": { "username": "…", "password": "…" }, "staffId": "<staff-uuid>", "subject": "<supabase-user-uuid>" }` from a private operator shell to `node src/setup.ts link-workforce`. The command records an audit event and returns the existing staff UUID. It rejects a duplicate subject, a second subject for the same staff record, and an account outside the operator's business and site. [Protected CLI input](docs/REAL-DATA-ONBOARDING.md)
+3. Start the Node service with `SF_API_PROFILE=tls`, `SF_AUTH_MODE=workforce` and the [protected environment configuration](backend/.env.example). Use `revoke` to remove the staff grant or `unlink-workforce` with the link input to retire just that issuer mapping. Both take effect on the next SupportFlow request. Sign-out clears the device credentials, records API revocation for the issuer session and requests issuer logout. An offline sign-out reports when remote revocation cannot be confirmed.
+
+Qualify each enabled provider on the intended issuer. Sign in an enrolled tester, then try an unapproved provider identity with the same email and a first-time unapproved identity. Verify that neither unapproved attempt creates an account or gains a grant, and that the issuer denies the unapproved identity link. The owner must also verify cancellation, refresh, logout and current grant denial on the target device. [Local and live evidence](docs/RELEASE-EVIDENCE.md)
+
 ## Available now and proposed
 
 | Capability | Status |
@@ -92,7 +131,7 @@ On a Mac, run the same loopback backend and `flutter run -d <simulator-id>`; iOS
 | Customer-visible entries kept in a separate allowlisted database view | **Available** (nothing reads it yet) |
 | Email, SMS or portal delivery of a public reply | **Proposed.** Not built, no delivery state is stored |
 | CommerceHub order and customer lookup | **Proposed.** Needs a staff-scoped CommerceHub read; order references are typed labels |
-| Google, Microsoft, Apple or Facebook sign-in through a managed issuer | **Proposed.** Not built; see [limits and handback](docs/RELEASE-EVIDENCE.md) |
+| Google, Microsoft, Apple or Facebook sign-in through Supabase Auth | **Implemented for a configured workforce build.** Live provider qualification is pending. |
 | Hosted service on a managed PostgreSQL | **Proposed.** Estimate in [infrastructure and cost](docs/INFRASTRUCTURE-AND-COST.md) |
 
 **Most valuable next improvement:** a staff-scoped CommerceHub order lookup, shown beside the case. Agents currently retype order references and cannot verify them. It would be proven by timing the same ten synthetic cases with and without the lookup and counting references that were wrong or unverified.

@@ -7,7 +7,6 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from 'pg';
-import { accountLock } from '../src/identity.ts';
 import { createProfile, dbUrl, freePort, hex, initializeDatabase, startPostgres, stopPostgres } from './local-postgres.mjs';
 
 const bin = process.env.SF_PG_BIN;
@@ -326,48 +325,78 @@ async function verifyThreadDenial(profile) {
     return reply.json();
   }
 
-  const author = await post('/v1/session', first, 201);
-  const viewer = await post('/v1/session', second, 201);
-  const headers = { authorization: 'Bearer ' + author.token };
-  const subject = 'Synthetic denied thread case';
-  const original = 'Private diagnostic sample';
-  const { id } = await post('/v1/cases', { subject, category: 'other', priority: 'normal' }, 201,
+  const lead = await post('/v1/session', supervisor, 201);
+  const agent = await post('/v1/session', second, 201);
+  const headers = { authorization: 'Bearer ' + lead.token };
+  const subject = 'Damaged lamp shade at pickup';
+  const replyText = 'We reserved a replacement for Friday pickup.';
+  const noteText = 'Hold the replacement at the service desk.';
+  const correctionText = 'Move the replacement to the west desk.';
+  const { id } = await post('/v1/cases', { subject, category: 'product', priority: 'normal' }, 201,
     { ...headers, 'idempotency-key': randomUUID() });
-  await post('/v1/cases/' + id + '/messages', {
-    visibility: 'internal', plainText: original, clientMessageId: randomUUID(), expectedCaseRevision: 1,
-  }, 201, headers);
+  const path = '/v1/cases/' + id;
+  const assigned = await post(path + '/actions', {
+    action: 'assign', assigneeId: agent.session.id, expectedCaseRevision: 1,
+  }, 200, { ...headers, 'idempotency-key': randomUUID() });
+  assert.equal(assigned.assigneeId, agent.session.id);
   await signIn(second);
   await tap(subject);
   await tap('Thread');
-  await visible(original);
-  const composer = 'Unsubmitted private draft';
-  await field(0, composer);
-  device('shell', 'input', 'keyevent', '4');
-  await visible(composer);
 
-  const client = new Client({ connectionString: dbUrl(profile, 'owner'), connectionTimeoutMillis: 2000 });
+  await reachAndTap('Public reply');
+  await field(0, replyText);
+  device('shell', 'input', 'keyevent', '4');
+  await reachAndTap('Record entry');
+  await visible('Record this as a public reply?');
+  await tap('Record entry');
+  await reach(replyText);
+
+  await field(0, noteText);
+  device('shell', 'input', 'keyevent', '4');
+  await reachAndTap('Record entry');
+  await reachAndTap('Correct entry 2');
+  await field(0, correctionText);
+  device('shell', 'input', 'keyevent', '4');
+  await reachAndTap('Record entry');
+  await reach('Corrects entry 2');
+  const draft = 'Check the stockroom after the afternoon delivery.';
+  await field(0, draft);
+  device('shell', 'input', 'keyevent', '4');
+  await reachAndTap('Save draft');
+  await reach('Draft saved on this device');
+
+  setup(profile, 'revoke', { owner, agent: { username: second.username } });
+  const deniedAt = performance.now();
+  await visible('Sign in to your support desk');
+  const nodes = ui();
+  for (const label of [replyText, noteText, correctionText, draft, 'Record entry', 'Save draft']) {
+    assert.equal(findLabel(nodes, label), undefined);
+  }
+  const read = (token) => fetch(base + path + '/messages', {
+    headers: { authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(5000),
+  });
+  assert.equal((await read(agent.token)).status, 401);
+  const observed = await read(lead.token);
+  assert.equal(observed.status, 200);
+  const { items } = await observed.json();
+  assert.deepEqual(items.map(item => [item.plainText, item.visibility, item.senderId]), [
+    [replyText, 'public', agent.session.id], [noteText, 'internal', agent.session.id],
+    [correctionText, 'internal', agent.session.id],
+  ]);
+  assert.equal(items[2].correctsMessageId, items[1].id);
+
+  const client = new Client({ connectionString: dbUrl(profile, 'api'), connectionTimeoutMillis: 2000 });
   await client.connect();
   try {
-    await client.query('BEGIN');
-    await accountLock(client, viewer.session.id);
-    const targetSite = randomUUID();
-    await client.query("INSERT INTO sf.sites VALUES ($1, $2, 'Synthetic East Desk')",
-      [viewer.session.businessId, targetSite]);
-    assert.equal((await client.query('UPDATE sf.accounts SET site_id = $1 WHERE id = $2',
-      [targetSite, viewer.session.id])).rowCount, 1);
-    await client.query('COMMIT');
+    const result = await client.query('SELECT id, plain_text FROM sf.case_public_thread WHERE case_id = $1', [id]);
+    assert.deepEqual(result.rows, [{ id: items[0].id, plain_text: replyText }]);
   } finally {
     await client.end();
   }
-  const deniedAt = performance.now();
-  await visible('This case is unavailable.');
-  const nodes = ui();
-  for (const label of [original, composer, 'Record entry']) {
-    assert.equal(findLabel(nodes, label), undefined);
-  }
-  assert.equal(nodes.some(node => node.class === 'android.widget.EditText'), false);
-  console.log('Verified: Android concealed the open thread and composer after the site changed (' +
-    (performance.now() - deniedAt).toFixed(0) + ' ms including accessibility snapshots).');
+  console.log('Verified: Android recorded one reply, one note and one internal correction as the assigned agent. ' +
+    'On grant removal the app concealed the thread, composer and saved draft (' +
+    (performance.now() - deniedAt).toFixed(0) + ' ms including independent reads). ' +
+    'The supervisor read three entries and the public projection contained the reply once.');
 }
 
 assert.equal(device('emu', 'avd', 'name').split(/[\r\n]+/)[0], 'SupportFlow_V3_QA',

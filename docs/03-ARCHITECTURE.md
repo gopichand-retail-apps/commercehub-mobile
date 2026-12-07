@@ -14,7 +14,9 @@
 
 ## 1. Operating scope
 
-SupportFlow V3 P0–P1 serves enrolled synthetic agents and supervisors in one explicitly local business and site. A separate local operator uses the owner's account to enroll staff. The November 24, 2026 V3 design approval covers the operating model. [Screens](SCREEN-DESIGN-SPEC.md) · [Traceability and backlog](REQUIREMENTS-TRACEABILITY.md)
+An agent records a public reply and an internal note before handing a case to the supervisor. Staff with current access to that business and site see both entries and their linked corrections. The customer projection exposes only public replies and public corrections, without staff authorship. The SupportFlow service owns the thread and its receipts. Customer delivery and CommerceHub lookup require their own services. [Screens](SCREEN-DESIGN-SPEC.md) · [Traceability and backlog](REQUIREMENTS-TRACEABILITY.md)
+
+Synthetic IT uses a loopback API and operator-issued passwords. A workforce build uses the system browser, an isolated Supabase issuer and the same Node service with verified TLS. The service resolves the verified issuer and subject to the existing staff UUID and authorizes current business, site and role inside each database transaction. [Workforce setup and operator linking](../README.md#configure-workforce-sign-in)
 
 The existing CommerceHub `OrderController` handles synthetic customer/guest order access. Its IT V4/V6 migrations introduce verified customer order ownership and application-session state. They do not supply an authorized staff case API. The proposed CommerceHub C-08 owner and existing ten apps receive no writes from SupportFlow. The local model owns only its separately enrolled business namespace. [Integration decisions](#5-decisions-and-applicable-limits)
 
@@ -25,17 +27,16 @@ The supplied two-file handoff was read explicitly. Archive entry SHA-256 and byt
 | [AGENTS.md](../AGENTS.md) | 2.6.2 / 69,680 | `ed3442d9bb56d176ccfb916477bd26950a78598ebdbbe1f8f6766be984136643` |
 | [06_FLUTTER_SUPPORTFLOW.md](06_FLUTTER_SUPPORTFLOW.md) | V3 / 58,626 | `0eee4b86ba50569a5f54719f3dae56a56b437dba8ccb93ce3f7d0becfc9d3353` |
 
-The SupportFlow destination and its enclosing mobile folder had no Git metadata at intake. No repository revision, branch, or remote main existed to synchronize. Nearby TeamFlow work stays outside this project. The local Codex config raises the documentation budget for this folder.
-
 ## 2. Source ownership and workflow
 
 | Module | Owns and exposes | Storage/dependencies |
 | --- | --- | --- |
-| Flutter access | `AccessGate`, `AccessController`, `AccessRepository` | Device vault token and draft-key pointer. Lifecycle access check every 30 seconds in foreground and on return. |
+| Flutter access | `AccessGate`, `AccessController`, `AccessRepository`, `WorkforceClient` | Device vault holds credentials and draft-key pointer. Workforce refresh is serialized and preserves the local session handle. Lifecycle access check every 30 seconds in foreground and on return. |
 | Flutter cases | `Workspace`, `InboxController`, `CasesRepository`, `CaseWorkRepository`, `ThreadScreen` | Typed inbox and detail, one secure intake draft and one secure work slot per active actor/site. |
 | Flutter foundation | `ApiClient`, `Content`, shared widgets | HTTPS to the configured origin in release builds, loopback HTTP in debug builds. Bundled versioned English/Arabic copy with generated fallback. |
 | REST adapter | `route` in `backend/src/main.ts` | Admission, headers, bounded parsing, error mapping and safe logs. |
 | Local identity | `readPrincipal`, `login`, `manageAgent` | Accounts/memberships, sessions and owner audit. |
+| Workforce identity | `verifyWorkforceToken`, `readWorkforcePrincipal`, `manageWorkforceIdentity` | Issuer signature, audience, expiry and OAuth session checks. Migration 006 adds immutable issuer/subject links and session revocations. The API role reads links. Only the operator role writes them. |
 | Case intake | `createCase`, `listCases`, `caseDetail` | Cases, create events and idempotency receipts. Uses a principal from identity. |
 | Staff case work | `changeCase`, `appendMessage`, `threadPage` | Scoped command receipts, state transitions, audit history and immutable entries. |
 
@@ -45,8 +46,9 @@ flowchart LR
   Views --> Providers["Riverpod controllers"]
   Providers --> Repositories["Typed repositories"]
   Repositories --> Vault["OS secure storage"]
-  Repositories --> REST["Loopback SupportFlow REST"]
-  Owner["Local owner operator"] --> CLI["Enrollment CLI"]
+  Repositories --> REST["SupportFlow REST"]
+  Views --> Browser["System browser and Supabase Auth"]
+  Owner["Workforce or synthetic IT operator"] --> CLI["Enrollment CLI"]
   REST --> Identity["Account and session checks"]
   REST --> Cases["Case intake and scoped reads"]
   CLI --> DB[("SupportFlow PostgreSQL")]
@@ -174,7 +176,7 @@ The app has no URL router. [`AccessGate`](../mobile/lib/main.dart) shows [`Acces
 
 | Surface | Source | Reached by | Notes |
 | --- | --- | --- | --- |
-| Sign-in | `access_screen.dart` | No session, revoked session, sign-out | Username and password only. No provider buttons exist. |
+| Sign-in | `access_screen.dart` | No session, revoked session, sign-out | Synthetic IT uses username and password. Workforce builds show the configured Google, Microsoft, Apple and Facebook providers. An incomplete workforce profile displays a configuration error. |
 | Owner notice | `workspace.dart` | Owner signs in | Owners cannot work cases. Their `canWorkCases` is false. |
 | Inbox | `inbox_screen.dart` | Default for agents and supervisors | Filters panel: search (80 chars), priority, status, assignment (*mine*, *unassigned*). *Load more* continues the snapshot. |
 | New case | `create_screen.dart` | **New case** button | Draft is saved in the vault. A saved operation key turns the button into *Retry save*. |
@@ -202,7 +204,7 @@ Owner of every durable result is PostgreSQL through the support API. Each result
 
 | Use case | Actor and prerequisites | Screen chain | Data and result | Failure, retry and restart behavior | Test |
 | --- | --- | --- | --- | --- | --- |
-| Sign in | Enrolled staff, enabled | Sign-in | Session row (token hash, 8 h). Token to vault | Wrong password is the same 401 as unknown user. Restart restores the session when the API still knows it. | `persistence.test.mjs` first-owner and restart; `widget_test.dart` invalid credentials |
+| Sign in | Enrolled staff, enabled | Sign-in | IT stores an eight-hour opaque session. Workforce stores issuer credentials in the device vault and reads the linked staff grant. | Restart restores only a current grant. Workforce cancellation leaves the sign-in page open. | `workforce-checks.mjs`, `workforce_test.dart`, `persistence.test.mjs` |
 | Enroll or revoke | Owner on the operator machine | CLI | Account and audit row. Revoke retires sessions | Wrong owner password refused. Revocation is effective on the next request. | `persistence.test.mjs` enrollment |
 | Browse inbox | Agent or supervisor | Inbox, filters, *Load more* | Page of case summaries and a signed cursor over a frozen membership snapshot | A cursor bound to another actor, site or filter is refused. Expired snapshot gives *cursor expired*. Revoked staff get 401 on the next page. | `persistence.test.mjs` inbox retains order; `handover-checks.mjs` filter isolation |
 | Create case | Agent | New case | Case, `created` event and receipt in one transaction | Lost reply: the saved key replays the committed case. Reuse of the key with a different payload is 409. | `persistence.test.mjs` HTTP replay and rollback |

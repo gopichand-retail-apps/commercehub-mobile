@@ -12,6 +12,7 @@ import { digest, hashPassword } from '../src/identity.ts';
 import { checkCaseWork } from './work-checks.mjs';
 import { checkLargeRoster, checkLongThread } from './deep-review-checks.mjs';
 import { checkHandover } from './handover-checks.mjs';
+import { checkWorkforce } from './workforce-checks.mjs';
 import {
   createProfile, dbUrl, freePort, hex, initializeDatabase, runPg, startPostgres, stopPostgres,
 } from '../tools/local-postgres.mjs';
@@ -28,7 +29,7 @@ const input = { subject: 'Cracked display carton', category: 'product', priority
 function setup(profile, command, input, expected = 0, options = {}) {
   const result = spawnSync(process.execPath, ['src/setup.ts', command, ...(options.target ? [options.target] : [])], {
     input: input === undefined ? undefined : JSON.stringify(input),
-    env: { ...process.env, SF_DATABASE_URL: dbUrl(profile, 'owner', options.db) }, encoding: 'utf8',
+    env: { ...process.env, ...options.env, SF_DATABASE_URL: dbUrl(profile, 'owner', options.db) }, encoding: 'utf8',
   });
   assert.equal(result.status, expected, result.stderr);
   return expected === 0 ? JSON.parse(result.stdout) : result.stderr.trim();
@@ -536,7 +537,7 @@ test('P0 uses real PostgreSQL and independent staff sessions, including restart 
           `${expected.map(row => row.count).join('/')} records in ${Math.round(performance.now() - restoreStarted)} ms.`);
       });
 
-      await t.test('forwards an existing version 1 case, event and receipt without changing their IDs', async () => {
+      await t.test('forwards an existing version 1 case, event and receipt without changing their IDs', async legacyTest => {
         const upgrade = 'supportflow_test_' + randomUUID().slice(0, 8);
         await databaseQuery(profile, 'admin', async db => {
           await db.query('CREATE DATABASE ' + upgrade + ' OWNER supportflow_owner');
@@ -587,7 +588,8 @@ test('P0 uses real PostgreSQL and independent staff sessions, including restart 
         const legacyCursor = encodeCursor(profile.cursor,
           ['inbox-snapshot', legacy.businessId, legacy.siteId, agent.id, '', '', undefined, undefined, 1],
           { snapshot, position: 1 });
-        assert.deepEqual(setup(profile, 'migrate', undefined, 0, { db: upgrade }), { version: 5 });
+        assert.deepEqual(setup(profile, 'migrate', undefined, 0, { target: '5', db: upgrade }), { version: 5 });
+        assert.deepEqual(setup(profile, 'migrate', undefined, 0, { db: upgrade }), { version: 6 });
         await stopApi(api);
         api = startApi(profile, upgrade);
         await waitReady(api, base);
@@ -618,6 +620,14 @@ test('P0 uses real PostgreSQL and independent staff sessions, including restart 
         const claim = await request(base, 'POST', path + '/actions', { token: login.token, key: randomUUID(),
           data: { action: 'claim', expectedCaseRevision: 2 } });
         assert.equal(claim.body.revision, 3);
+        await checkWorkforce({ t: legacyTest, profile, port: await freePort(0), url: dbUrl(profile, 'api', upgrade),
+          stopApi, agent, historical: { id, message: legacyMessage, receipt: legacyReceipt },
+          dbQuery: (role, callback) => databaseQuery(profile, role, callback, upgrade),
+          setup: (command, reference, env, failure) => {
+            const result = setup(profile, command, { owner, ...reference }, failure ? 1 : 0, { db: upgrade, env });
+            assert.deepEqual(result, failure ?? { id: agent.id });
+          },
+        });
       });
     } finally {
       await stopApi(api);

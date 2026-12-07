@@ -15,7 +15,7 @@ type Account = {
   expiresAt: Date;
 };
 
-export type Principal = Account & { tokenHash: string };
+export type Principal = Account;
 export const hashPassword = (password: string) =>
   hash(password, { memoryCost: 19456, timeCost: 2, parallelism: 1 });
 export const checkPassword = verify;
@@ -26,9 +26,9 @@ export function sessionView(account: Account) {
   return { id, username, businessId, siteId, role, businessName, siteName, expiresAt };
 }
 
-const profile = 'a.id, a.username, a.role, a.business_id AS "businessId", a.site_id AS "siteId", ' +
+export const accountProfile = 'a.id, a.username, a.role, a.business_id AS "businessId", a.site_id AS "siteId", ' +
   'b.name AS "businessName", l.name AS "siteName"';
-const joins = 'JOIN sf.businesses b ON b.id = a.business_id ' +
+export const accountJoins = 'JOIN sf.businesses b ON b.id = a.business_id ' +
   'JOIN sf.sites l ON (l.business_id, l.id) = (a.business_id, a.site_id)';
 
 export async function accountLock(client: PoolClient, id: string, shared = false) {
@@ -43,21 +43,21 @@ export function tokenHashFrom(header: string | undefined) {
   return digest(header.slice(7));
 }
 
-export async function readPrincipal(client: PoolClient, tokenHash: string): Promise<Principal> {
+export async function readPrincipal(client: PoolClient, tokenHash: string, signingOut: boolean): Promise<Principal> {
   const candidate = (await client.query<{ account_id: string }>(
     'SELECT account_id FROM sf.sessions WHERE token_hash = $1', [tokenHash],
   )).rows[0];
   if (!candidate) throw new ApiError(401, 'session_required');
-  await accountLock(client, candidate.account_id, true);
+  await accountLock(client, candidate.account_id, !signingOut);
   const result = await client.query<Account>(
-    'SELECT ' + profile + ', s.expires_at AS "expiresAt" FROM sf.sessions s ' +
-      'JOIN sf.accounts a ON a.id = s.account_id ' + joins +
+    'SELECT ' + accountProfile + ', s.expires_at AS "expiresAt" FROM sf.sessions s ' +
+      'JOIN sf.accounts a ON a.id = s.account_id ' + accountJoins +
       ' WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp() AND a.enabled',
     [tokenHash],
   );
   const account = result.rows[0];
   if (!account) throw new ApiError(401, 'session_required');
-  return { ...account, tokenHash };
+  return account;
 }
 
 export function requireAgent(principal: Principal) {
@@ -81,8 +81,8 @@ export async function login(pool: Pool, input: unknown, dummyHash: string) {
       'WITH issued AS (INSERT INTO sf.sessions (token_hash, account_id, expires_at) ' +
         "SELECT $1, id, clock_timestamp() + interval '8 hours' FROM sf.accounts " +
         'WHERE id = $2 AND enabled AND password_hash = $3 RETURNING account_id, expires_at) ' +
-        'SELECT ' + profile + ', i.expires_at AS "expiresAt" FROM issued i ' +
-        'JOIN sf.accounts a ON a.id = i.account_id ' + joins,
+        'SELECT ' + accountProfile + ', i.expires_at AS "expiresAt" FROM issued i ' +
+        'JOIN sf.accounts a ON a.id = i.account_id ' + accountJoins,
       [digest(token), account.id, account.password_hash],
     );
     if (!result.rows[0]) throw new ApiError(401, 'credentials_rejected');
@@ -90,7 +90,7 @@ export async function login(pool: Pool, input: unknown, dummyHash: string) {
   });
 }
 
-export async function revokeSession(client: PoolClient, principal: Principal) {
+export async function revokeSession(client: PoolClient, tokenHash: string) {
   await client.query('UPDATE sf.sessions SET revoked_at = clock_timestamp() WHERE token_hash = $1',
-    [principal.tokenHash]);
+    [tokenHash]);
 }
